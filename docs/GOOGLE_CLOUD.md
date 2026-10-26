@@ -55,3 +55,17 @@ Si la aplicación OAuth permanece en modo **Prueba**, entra en [Google Auth Plat
 **Seguridad:** nunca adjuntes capturas que muestren contraseñas, tokens, client secrets, correos personales, identificadores de sesión o archivos privados.
 
 **Estado:** pasos de Google Auth Platform documentados a partir de las capturas de la máquina virtual. Queda pendiente validar el flujo completo y la persistencia de OAuth.
+
+
+## 5A. Capturas de la prueba: creación de credenciales
+
+La prueba en Google Cloud confirma esta secuencia de pantallas:
+
+1. **Crear ID de cliente de OAuth:** en **Tipo de aplicación** seleccionar **App de escritorio**; en **Nombre** escribir `DriveBridge` (o un nombre identificable). Pulsar **Crear**. La opción opcional **Use this client for an AI-powered agent** no es necesaria para DriveBridge y se recomienda dejarla desactivada.
+2. **Se creó el cliente de OAuth:** aparece un diálogo con el **ID de cliente** y el **Secreto del cliente**. Google advierte que el secreto podría no poder verse ni descargarse después de cerrar este diálogo. Copiarlo directamente a la configuración local y guardarlo de forma segura; **no incluirlo en capturas, documentos o GitHub**. El aviso también recuerda que la autorización puede quedar restringida a usuarios de prueba.
+3. **Credenciales — APIs y servicios:** comprobar que el cliente aparece en la tabla **IDs de clientes de OAuth 2.0**, con tipo **Escritorio**.
+4. **DriveBridge Linux — Crear conexión OAuth:** escribir el nombre del remoto, el Client ID y el Client Secret en la aplicación local. El diálogo informa que rclone guarda las credenciales en `~/.config/rclone/rclone.conf` y que durante la creación los parámetros pueden quedar temporalmente visibles a otros procesos del mismo usuario. Confirmar solo en un equipo confiable.
+
+**Seguridad de las capturas:** las originales incluyen un secreto OAuth visible en un editor de texto. No se adjuntan a este repositorio. Si ese secreto ya se compartió, se recomienda rotarlo en Google Cloud antes de cualquier distribución. Para el manual visual, usar capturas nuevas con secreto, ID, correo, proyecto y sesión ocultos.
+
+**Estado:** pasos registrados en pruebas de máquina virtual; autorización y montaje posteriores aún pendientes de validación.
