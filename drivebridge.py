@@ -76,7 +76,7 @@ class Window(Gtk.Window):
         if not terminal:
             self.log("Abre una terminal y ejecuta: rclone config")
             return
-        cmd=[terminal,"--","rclone","config"] if terminal in ("gnome-terminal","kgx") else [terminal,"-e","rclone config"]
+        cmd=[terminal,"--","rclone","config"] if terminal in ("gnome-terminal","kgx") else [terminal,"-e","rclone","config"]
         try:
             subprocess.Popen(cmd)
             self.log("Al terminar OAuth, pulsa Actualizar remotos.")
