@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.log
+.env
+rclone.conf
+*client_secret*.json
+*.token
+*.bak
