@@ -2,3 +2,8 @@
 
 %:
 	dh $@
+
+override_dh_auto_install:
+	dh_auto_install
+	install -d debian/tmp/usr/lib/gdrivebridge-linux
+	dpkg-parsechangelog -SVersion > debian/tmp/usr/lib/gdrivebridge-linux/version

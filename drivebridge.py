@@ -15,14 +15,20 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 
+from updates import CHECK_INTERVAL, ReleaseCheckError, Version, available_release, installed_version
+
 GOOGLE_CLOUD_PROJECT_URL = 'https://console.cloud.google.com/projectcreate'
 GOOGLE_CLOUD_CREDENTIALS_URL = 'https://console.cloud.google.com/apis/credentials'
 GOOGLE_CLOUD_API_URL = 'https://console.cloud.google.com/apis/library/drive.googleapis.com'
 import gi
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gio, GLib, Gtk
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import GdkPixbuf, Gio, GLib, Gtk
 
 ROOT = Path(__file__).resolve().parent
+APP_LOGO = ROOT / 'assets' / 'gdrivebridge-linux.png'
+if not APP_LOGO.is_file():
+    APP_LOGO = Path('/usr/share/gdrivebridge-linux/gdrivebridge-linux.png')
 SERVICE = 'drivebridge-rclone.service'
 APP_NAME = 'GdriveBridge Linux'
 APP_ID = 'io.github.link2825.GdriveBridgeLinux'
@@ -273,6 +279,12 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.prompt_key = None
         self.config_dir = Path(GLib.get_user_config_dir()) / 'gdrivebridge'
         self.notifications = self.read_preference('notifications', 'off') == 'on'
+        self.local_version = installed_version(ROOT)
+        self.current_version = Version.parse(self.local_version)
+        self.update_enabled = self.read_preference('check-updates', 'on') == 'on'
+        self.available_update = None
+        self.update_notified = None
+        self.update_source = 0
         self.auto_preference = self.read_preference('autostart', 'on') != 'off'
         self.mount_status = None
         self.mount_statuses = {}
@@ -302,11 +314,21 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.refresh_remotes()
         self.refresh_status()
         self.monitor_source = GLib.timeout_add_seconds(15, self.poll_dashboard)
+        self.poll_updates()
+        self.update_source = GLib.timeout_add_seconds(CHECK_INTERVAL, self.poll_updates)
 
     def ui(self):
         header = Gtk.HeaderBar(title=APP_NAME, show_close_button=True)
+        header.set_has_subtitle(bool(self.local_version))
+        if self.local_version:
+            header.set_subtitle(f'Versión {self.local_version}')
         self.set_titlebar(header)
-        icon = Gtk.Image.new_from_icon_name('folder-remote-symbolic', Gtk.IconSize.BUTTON)
+        try:
+            icon = Gtk.Image.new_from_pixbuf(
+                GdkPixbuf.Pixbuf.new_from_file_at_scale(str(APP_LOGO), 28, 28, True))
+            self.set_icon_from_file(str(APP_LOGO))
+        except GLib.Error:
+            icon = Gtk.Image.new_from_icon_name('folder-remote-symbolic', Gtk.IconSize.BUTTON)
         header.pack_start(icon)
         menu_button = Gtk.MenuButton()
         menu_button.set_image(Gtk.Image.new_from_icon_name('open-menu-symbolic', Gtk.IconSize.BUTTON))
@@ -403,6 +425,11 @@ class DriveBridge(Gtk.ApplicationWindow):
         page = self.section('home', 'Inicio')
         heading = self.note(page, '')
         heading.set_markup('<span size="xx-large" weight="bold">Inicio</span>')
+        self.update_banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12,
+                                     no_show_all=True)
+        self.update_banner_text = self.note(self.update_banner, '')
+        self.button(self.update_banner, 'Ver versión disponible', self.open_update)
+        page.pack_start(self.update_banner, False, False, 0)
         content = self.dashboard_card(page)
         identity = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         identity.pack_start(Gtk.Image.new_from_icon_name('folder-remote-symbolic', Gtk.IconSize.DND),
@@ -608,8 +635,75 @@ class DriveBridge(Gtk.ApplicationWindow):
     def build_settings(self):
         page = self.section('settings', 'Ajustes')
         self.theme_row(page, 'Tema de la aplicación')
+        switch = self.preference_switch(page, 'Buscar actualizaciones automáticamente',
+                                        self.update_enabled)
+        switch.connect('notify::active', self.toggle_updates)
+        self.update_button = self.button(page, 'Buscar actualizaciones', self.check_updates)
+        self.update_status = self.note(page, 'Consulta las versiones publicadas en GitHub.')
+        self.update_link = self.button(page, 'Ver versión disponible', self.open_update)
+        self.update_link.set_sensitive(False)
         self.note(page, 'Con las notificaciones activadas, cerrar la ventana deja la app en segundo plano. '
                         'Selecciona Salir en el menú de la cabecera para finalizarla.')
+
+    def toggle_updates(self, switch, _property):
+        enabled = switch.get_active()
+        if enabled == self.update_enabled:
+            return
+        if self.write_preference('check-updates', 'on' if enabled else 'off'):
+            self.update_enabled = enabled
+            self.poll_updates()
+        else:
+            switch.set_active(self.update_enabled)
+
+    def poll_updates(self):
+        if self.update_enabled:
+            self.check_updates()
+        return GLib.SOURCE_CONTINUE
+
+    def check_updates(self, *_):
+        if not self.update_button.get_sensitive():
+            return
+        if not self.current_version:
+            self.update_status.set_text('No se pudo identificar la versión instalada.')
+            return
+        self.update_button.set_sensitive(False)
+        self.update_status.set_text('Buscando actualizaciones…')
+
+        def check():
+            try:
+                return available_release(self.current_version)
+            except ReleaseCheckError as error:
+                return error
+
+        self.run_dashboard_task(check, self.show_update)
+
+    def show_update(self, result):
+        self.update_button.set_sensitive(True)
+        if isinstance(result, ReleaseCheckError):
+            self.update_status.set_text(str(result))
+            return
+        self.available_update = result
+        self.update_link.set_sensitive(result is not None)
+        if result is None:
+            self.update_banner.hide()
+            self.update_status.set_text('No hay una versión publicada más reciente para este canal.')
+            return
+        message = f'GdriveBridge Linux {result.tag} está disponible.'
+        self.update_status.set_text(message)
+        self.update_banner_text.set_text(message)
+        for child in self.update_banner.get_children():
+            child.show_all()
+        self.update_banner.show()
+        if self.update_notified != result.tag and self.notifications:
+            self.update_notified = result.tag
+            self.notify_desktop('Actualización disponible', message)
+
+    def open_update(self, *_):
+        if self.available_update is not None:
+            try:
+                Gtk.show_uri_on_window(self, self.available_update.url, Gtk.get_current_event_time())
+            except GLib.Error:
+                self.alert('No se pudo abrir la versión en el navegador.')
 
     def theme_row(self, page, label):
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -798,7 +892,8 @@ class DriveBridge(Gtk.ApplicationWindow):
                 report_error()
                 return
             payload = GLib.Variant('(susssasa{sv}i)', (
-                APP_NAME, 0, 'folder-remote', title, message, [],
+                APP_NAME, 0, APP_LOGO.as_uri() if APP_LOGO.is_file() else 'folder-remote',
+                title, message, [],
                 {'urgency': GLib.Variant('y', 2 if urgent else 1)}, -1,
             ))
             bus.call('org.freedesktop.Notifications', '/org/freedesktop/Notifications',
@@ -1424,6 +1519,9 @@ class DriveBridge(Gtk.ApplicationWindow):
         if self.monitor_source:
             GLib.source_remove(self.monitor_source)
             self.monitor_source = 0
+        if self.update_source:
+            GLib.source_remove(self.update_source)
+            self.update_source = 0
         Gtk.StyleContext.remove_provider_for_screen(self.get_screen(), self.css)
 
 

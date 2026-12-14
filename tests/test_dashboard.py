@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from drivebridge import (DriveBridge, DriveQuota, Gio, GLib, Gtk, LEGACY_TARGET, MOUNT_DIR, MountStatus,
                          RECOVERY_DELAY, RECOVERY_STABLE, account_target, query_mount_status, query_quota,
                          request_mount_recovery)
+from updates import Release, Version
 
 
 class DashboardTests(unittest.TestCase):
@@ -25,7 +26,8 @@ class DashboardTests(unittest.TestCase):
         old_theme = self.settings.props.gtk_application_prefer_dark_theme
         self.addCleanup(setattr, self.settings.props, 'gtk_application_prefer_dark_theme', old_theme)
         self.settings.props.gtk_application_prefer_dark_theme = False
-        with patch.object(DriveBridge, 'refresh_status'), patch.object(DriveBridge, 'refresh_remotes'):
+        with (patch.object(DriveBridge, 'refresh_status'), patch.object(DriveBridge, 'refresh_remotes'),
+              patch.object(DriveBridge, 'poll_updates')):
             self.window = DriveBridge()
         self.enterContext(patch.object(self.window, 'run_dashboard_task',
                                        side_effect=lambda task, callback: callback(task())))
@@ -57,6 +59,26 @@ class DashboardTests(unittest.TestCase):
         for index, name in enumerate(expected):
             self.window.sidebar.select_row(self.window.sidebar.get_row_at_index(index))
             self.assertEqual(self.window.pages.get_visible_child_name(), name)
+
+    def test_update_shows_banner_and_only_notifies_once(self):
+        self.assertEqual(self.window.get_titlebar().get_subtitle(), f'Versión {self.window.local_version}')
+        self.assertFalse(self.window.update_banner.get_visible())
+        release = Release('v99.0.0', Version.parse('v99.0.0'))
+        self.window.notifications = True
+        with (patch('drivebridge.available_release', return_value=release) as lookup,
+              patch.object(self.window, 'notify_desktop') as notify):
+            self.window.update_enabled = False
+            self.assertEqual(self.window.poll_updates(), GLib.SOURCE_CONTINUE)
+            lookup.assert_not_called()
+            self.window.update_button.clicked()
+            self.window.update_button.clicked()
+            notify.assert_called_once()
+        self.assertTrue(self.window.update_banner.get_visible())
+        with patch.object(Gtk, 'show_uri_on_window') as open_uri:
+            self.window.update_link.clicked()
+        self.assertEqual(open_uri.call_args.args[1], release.url)
+        self.window.show_update(None)
+        self.assertFalse(self.window.update_banner.get_visible())
 
     def test_dashboard_reconnects_selected_remote(self):
         self.assertFalse(self.window.reconnect_drive.get_sensitive())
