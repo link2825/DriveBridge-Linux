@@ -3,7 +3,14 @@ set -Eeuo pipefail
 [[ $EUID != 0 ]] || exit 1
 REMOTE="${1:-GoogleDrive}"; MODE="${2:-full}"; SIZE="${3:-10G}"; AUTOSTART="${4:-on}"
 [[ $REMOTE =~ ^[a-zA-Z0-9_-]+$ && $MODE =~ ^(full|writes)$ && $SIZE =~ ^[1-9][0-9]*[KMGTP]$ && $AUTOSTART =~ ^(on|off)$ ]] || { echo 'Parámetros inválidos'; exit 1; }
-rclone listremotes | grep -Fxq "$REMOTE:" || { echo 'Crea primero la conexión en el asistente.'; exit 1; }
+RCLONE=$(type -P rclone) && RCLONE=$(realpath -- "$RCLONE") ||
+    { echo 'No se encontró el ejecutable de rclone.'; exit 1; }
+[[ $RCLONE != *[$'\r\n']* ]] || { echo 'Ruta de rclone inválida.'; exit 1; }
+# systemd interpreta las barras inversas, las comillas y los especificadores %.
+RCLONE_UNIT=${RCLONE//\\/\\\\}
+RCLONE_UNIT=${RCLONE_UNIT//\"/\\\"}
+RCLONE_UNIT=${RCLONE_UNIT//%/%%}
+"$RCLONE" listremotes | grep -Fxq "$REMOTE:" || { echo 'Crea primero la conexión en el asistente.'; exit 1; }
 # No tocar un montaje previo: evita interrumpir escrituras o duplicar servicios.
 if mountpoint -q "$HOME/GoogleDrive"; then echo 'GoogleDrive ya está montado. Conservamos el montaje actual. Cierra documentos y desmonta manualmente antes de sustituirlo.'; exit 1; fi
 for unit in rclone-gdrive.service drivebridge-rclone.service; do
@@ -11,7 +18,7 @@ for unit in rclone-gdrive.service drivebridge-rclone.service; do
 done
 mkdir -p "$HOME/GoogleDrive" "$HOME/.cache/rclone-vfs" "$HOME/.config/systemd/user"
 [[ -z $(ls -A "$HOME/GoogleDrive") ]] || { echo 'GoogleDrive contiene archivos locales. Muévelos antes de montar.'; exit 1; }
-rclone lsf "$REMOTE:" --max-depth 1 >/dev/null || { echo 'No hay acceso a Drive. Reautoriza desde el asistente.'; exit 1; }
+"$RCLONE" lsf "$REMOTE:" --max-depth 1 >/dev/null || { echo 'No hay acceso a Drive. Reautoriza desde el asistente.'; exit 1; }
 SERVICE="$HOME/.config/systemd/user/drivebridge-rclone.service"
 [[ ! -e $SERVICE ]] || cp -p "$SERVICE" "$SERVICE.bak.$(date +%s)"
 cat > "$SERVICE" <<UNIT
@@ -21,7 +28,7 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 [Service]
 Type=notify
-ExecStart=/usr/bin/rclone mount ${REMOTE}: %h/GoogleDrive --config=%h/.config/rclone/rclone.conf --vfs-cache-mode=$MODE --vfs-cache-max-size=$SIZE --vfs-cache-max-age=24h --vfs-write-back=10s --buffer-size=32M --dir-cache-time=24h --poll-interval=1m --cache-dir=%h/.cache/rclone-vfs
+ExecStart=":$RCLONE_UNIT" mount ${REMOTE}: %h/GoogleDrive --config=%h/.config/rclone/rclone.conf --vfs-cache-mode=$MODE --vfs-cache-max-size=$SIZE --vfs-cache-max-age=24h --vfs-write-back=10s --buffer-size=32M --dir-cache-time=24h --poll-interval=1m --cache-dir=%h/.cache/rclone-vfs
 ExecStop=/usr/bin/fusermount3 -u %h/GoogleDrive
 Restart=on-failure
 RestartSec=10

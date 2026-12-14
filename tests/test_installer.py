@@ -16,8 +16,9 @@ class InstallerTests(unittest.TestCase):
         self.home.mkdir()
         self.calls = root / 'calls'
         self.unit = self.home / '.config/systemd/user/drivebridge-rclone.service'
-        mocks = root / 'bin'
+        mocks = root / 'bin %portable'
         mocks.mkdir()
+        self.rclone = mocks / 'rclone'
         stubs = {
             'rclone': '''
                 case "$*" in
@@ -59,6 +60,8 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('--user enable --now drivebridge-rclone.service',
                       self.calls.read_text(encoding='utf-8'))
         unit = self.unit.read_text(encoding='utf-8')
+        escaped_rclone = str(self.rclone).replace('%', '%%')
+        self.assertIn(f'ExecStart=":{escaped_rclone}" mount Fixture:', unit)
         self.assertIn('StartLimitIntervalSec=300\nStartLimitBurst=5\n', unit)
         self.assertIn('RestartSec=10\n', unit)
 
