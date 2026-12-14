@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 [[ $EUID != 0 ]] || exit 1
-REMOTE="${1:-GoogleDrive}"; MODE="${2:-full}"; SIZE="${3:-10G}"
-[[ $REMOTE =~ ^[a-zA-Z0-9_-]+$ && $MODE =~ ^(full|writes)$ && $SIZE =~ ^[1-9][0-9]*[KMGTP]$ ]] || { echo 'Parámetros inválidos'; exit 1; }
+REMOTE="${1:-GoogleDrive}"; MODE="${2:-full}"; SIZE="${3:-10G}"; AUTOSTART="${4:-on}"
+[[ $REMOTE =~ ^[a-zA-Z0-9_-]+$ && $MODE =~ ^(full|writes)$ && $SIZE =~ ^[1-9][0-9]*[KMGTP]$ && $AUTOSTART =~ ^(on|off)$ ]] || { echo 'Parámetros inválidos'; exit 1; }
 rclone listremotes | grep -Fxq "$REMOTE:" || { echo 'Crea primero la conexión en el asistente.'; exit 1; }
 # No tocar un montaje previo: evita interrumpir escrituras o duplicar servicios.
 if mountpoint -q "$HOME/GoogleDrive"; then echo 'GoogleDrive ya está montado. Conservamos el montaje actual. Cierra documentos y desmonta manualmente antes de sustituirlo.'; exit 1; fi
@@ -30,7 +30,12 @@ TimeoutStopSec=120
 WantedBy=default.target
 UNIT
 systemctl --user daemon-reload
-systemctl --user enable --now drivebridge-rclone.service
+if [[ $AUTOSTART == on ]]; then
+    systemctl --user enable --now drivebridge-rclone.service
+else
+    systemctl --user disable drivebridge-rclone.service
+    systemctl --user start drivebridge-rclone.service
+fi
 mountpoint -q "$HOME/GoogleDrive" || { echo 'Servicio iniciado pero montaje no confirmado. Ejecuta diagnóstico.'; exit 1; }
 python3 - <<'PYTHON'
 from pathlib import Path
@@ -38,4 +43,7 @@ p=Path.home()/'.config/gtk-3.0/bookmarks'; p.parent.mkdir(parents=True,exist_ok=
 uri=(Path.home()/'GoogleDrive').as_uri(); lines=p.read_text().splitlines() if p.exists() else []
 if not any(x.split(' ',1)[0]==uri for x in lines): p.write_text('\n'.join(lines+[uri+' Google Drive'])+'\n')
 PYTHON
-echo 'Montaje confirmado. Disponible al iniciar sesión en ~/GoogleDrive.'
+echo 'Montaje confirmado en ~/GoogleDrive.'
+if [[ $AUTOSTART == on ]]; then
+    echo 'La conexión automática está activada.'
+fi

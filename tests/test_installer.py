@@ -1,0 +1,88 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+INSTALLER = Path(__file__).resolve().parents[1] / 'scripts' / 'install.sh'
+
+
+@unittest.skipIf(os.geteuid() == 0, 'El instalador debe ejecutarse como usuario no root.')
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home = root / 'home'
+        self.home.mkdir()
+        self.calls = root / 'calls'
+        self.unit = self.home / '.config/systemd/user/drivebridge-rclone.service'
+        mocks = root / 'bin'
+        mocks.mkdir()
+        stubs = {
+            'rclone': '''
+                case "$*" in
+                    listremotes) echo Fixture: ;;
+                    'lsf Fixture: --max-depth 1') exit 0 ;;
+                    *) exit 98 ;;
+                esac
+            ''',
+            'mountpoint': '''
+                [[ "$*" == "-q $HOME/GoogleDrive" ]] || exit 98
+                test -f "$HOME/fake-mounted"
+            ''',
+            'systemctl': '''
+                printf '%s\n' "$*" >> "$TEST_CALLS"
+                case "$*" in
+                    '--user is-active --quiet rclone-gdrive.service'|\
+                    '--user is-active --quiet drivebridge-rclone.service') exit 3 ;;
+                    '--user daemon-reload'|'--user disable drivebridge-rclone.service') exit 0 ;;
+                    '--user enable --now drivebridge-rclone.service'|\
+                    '--user start drivebridge-rclone.service') touch "$HOME/fake-mounted" ;;
+                    *) exit 98 ;;
+                esac
+            ''',
+        }
+        for name, body in stubs.items():
+            stub = mocks / name
+            stub.write_text('#!/bin/bash\n' + body, encoding='utf-8')
+            stub.chmod(0o700)
+        self.environment = {'HOME': str(self.home), 'PATH': f'{mocks}:/usr/bin:/bin',
+                            'TEST_CALLS': str(self.calls)}
+
+    def install(self, *arguments):
+        return subprocess.run(['/bin/bash', str(INSTALLER), 'Fixture', 'writes', '2G', *arguments],
+                              env=self.environment, capture_output=True, text=True, timeout=10)
+
+    def test_default_preserves_automatic_mount_and_start_limits(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('--user enable --now drivebridge-rclone.service',
+                      self.calls.read_text(encoding='utf-8'))
+        unit = self.unit.read_text(encoding='utf-8')
+        self.assertIn('StartLimitIntervalSec=300\nStartLimitBurst=5\n', unit)
+        self.assertIn('RestartSec=10\n', unit)
+
+    def test_manual_mount_starts_once_without_enabling_login(self):
+        result = self.install('off')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(calls[-2:], ['--user disable drivebridge-rclone.service',
+                                      '--user start drivebridge-rclone.service'])
+        self.assertFalse(any('enable' in call for call in calls))
+
+    def test_reinstall_preserves_mounted_service(self):
+        self.unit.parent.mkdir(parents=True)
+        self.unit.write_text('existing fixture service\n', encoding='utf-8')
+        (self.home / 'fake-mounted').touch()
+        result = self.install('off')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ya está montado', result.stdout)
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(self.unit.read_text(encoding='utf-8'), 'existing fixture service\n')
+
+    def test_invalid_autostart_performs_no_service_operations(self):
+        result = self.install('invalid')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Parámetros inválidos', result.stdout)
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.unit.exists())

@@ -18,11 +18,17 @@ python3 drivebridge.py
 4. Autoriza el navegador, elige el remoto y pulsa **Instalar montaje**.
 5. Comprueba el servicio y abre `~/GoogleDrive` desde Nautilus.
 
+## Panel de Inicio
+
+- **Almacenamiento** consulta la cuota que informa rclone para la conexión seleccionada. Cuando el servidor informa la cuota global de Google se incluye el uso de otros servicios de la cuenta. Las unidades compartidas y las cuentas sin datos de cuota pueden mostrar información parcial.
+- **Conexión automática** controla el inicio del servicio systemd al iniciar sesión. Antes de instalar el montaje guarda la preferencia para la instalación. Cambiarla después deja el montaje actual en funcionamiento.
+- **Notificaciones** avisa de la desconexión, recuperación y fallos del montaje y de problemas reiterados al consultar Google Drive. Con las notificaciones activadas, cerrar la ventana deja el monitor en segundo plano. El botón **Salir** termina la app y el monitor. Para recibir avisos después de volver a iniciar sesión, abre GdriveBridge Linux.
+
 ## Configuración validada
 
 `--vfs-cache-mode=full --vfs-cache-max-size=10G --vfs-cache-max-age=24h --vfs-write-back=10s --buffer-size=32M --dir-cache-time=24h --poll-interval=1m`
 
-El servicio systemd usa `Type=notify`, `Restart=on-failure`, y se inicia con la sesión del usuario. El directorio `~/GoogleDrive` es un punto de montaje, **no una copia local independiente**. Los cambios pueden estar pendientes de subir: no cierres sesión ni desmontes mientras haya escrituras pendientes.
+El servicio systemd usa `Type=notify` y `Restart=on-failure`. Se inicia con la sesión del usuario si la conexión automática está activada. El directorio `~/GoogleDrive` es un punto de montaje, **no una copia local independiente**. Los cambios pueden estar pendientes de subir: no cierres sesión ni desmontes mientras haya escrituras pendientes.
 
 ## Seguridad
 

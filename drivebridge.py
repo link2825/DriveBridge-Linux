@@ -1,37 +1,160 @@
 #!/usr/bin/env python3
 """GdriveBridge Linux — GTK3 desktop integration for Google Drive."""
+from __future__ import annotations
+
+import json
 import os
 import pty
 import re
 import select
-import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import webbrowser
+from dataclasses import dataclass
+from pathlib import Path
 
 GOOGLE_CLOUD_PROJECT_URL = 'https://console.cloud.google.com/projectcreate'
 GOOGLE_CLOUD_CREDENTIALS_URL = 'https://console.cloud.google.com/apis/credentials'
 GOOGLE_CLOUD_API_URL = 'https://console.cloud.google.com/apis/library/drive.googleapis.com'
-from pathlib import Path
-
 import gi
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, GLib
+from gi.repository import Gio, GLib, Gtk
 
 ROOT = Path(__file__).resolve().parent
 SERVICE = 'drivebridge-rclone.service'
 APP_NAME = 'GdriveBridge Linux'
+APP_ID = 'io.github.link2825.GdriveBridgeLinux'
 MOUNT_DIR = Path.home() / 'GoogleDrive'
 THEMES = {'system': 'Automático', 'light': 'Claro', 'dark': 'Oscuro'}
+SYSTEMCTL = ['systemctl', '--user']
+QUOTA_INTERVAL = 120
+SIDEBAR_ICONS = {
+    'home': 'go-home-symbolic', 'accounts': 'system-users-symbolic',
+    'mount': 'drive-harddisk-symbolic', 'activity': 'utilities-system-monitor-symbolic',
+    'settings': 'emblem-system-symbolic',
+}
 URL_RE = re.compile(r'https?://(?:127\.0\.0\.1|localhost)(?::\d+)?/[^\s\x1b]*|https://accounts\.google\.com/[^\s\x1b]*')
 
-class DriveBridge(Gtk.Window):
-    def __init__(self):
-        super().__init__(title=APP_NAME)
-        self.set_default_size(880, 650)
-        self.connect('destroy', self.on_close)
+DASHBOARD_CSS = b'''
+@define-color gdrivebridge_accent #1867dc;
+.drivebridge-sidebar {
+    background-color: mix(@theme_bg_color, @gdrivebridge_accent, 0.11);
+    padding: 12px 10px;
+}
+.drivebridge-sidebar row { border-radius: 8px; }
+.drivebridge-sidebar row:selected {
+    background-color: mix(@theme_bg_color, @gdrivebridge_accent, 0.28);
+    color: @theme_fg_color;
+}
+.drivebridge-card {
+    background-color: @theme_base_color;
+    border: 1px solid alpha(@theme_fg_color, 0.2);
+    border-radius: 12px;
+}
+.drivebridge-card > border { border: none; }
+.drivebridge-state {
+    border-radius: 12px;
+    padding: 3px 9px;
+    background-color: alpha(@theme_fg_color, 0.08);
+}
+.drivebridge-state.drivebridge-ready { background-color: alpha(#2eaa62, 0.29); }
+.drivebridge-state.drivebridge-warning { background-color: alpha(#d99a28, 0.28); }
+.drivebridge-capacity trough, .drivebridge-capacity progress {
+    min-height: 9px;
+    border-radius: 6px;
+}
+progressbar.drivebridge-capacity progress, switch.drivebridge-toggle:checked {
+    background-image: none;
+    background-color: @gdrivebridge_accent;
+    border-color: @gdrivebridge_accent;
+}
+button.drivebridge-primary.suggested-action {
+    background-image: none;
+    background-color: @gdrivebridge_accent;
+    border-color: @gdrivebridge_accent;
+    color: white;
+}
+button.drivebridge-primary.suggested-action:hover {
+    background-color: shade(@gdrivebridge_accent, 0.92);
+}
+button.drivebridge-primary.suggested-action:disabled {
+    background-color: alpha(@gdrivebridge_accent, 0.28);
+    border-color: transparent;
+    color: @theme_fg_color;
+}
+'''
+
+
+def dashboard_command(argv, timeout=8):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None
+
+
+@dataclass(frozen=True)
+class MountStatus:
+    service: str
+    startup: str
+    mounted: bool | None
+    result: str = ''
+
+
+def query_mount_status():
+    status = dashboard_command([*SYSTEMCTL, 'show', SERVICE,
+                                '--property=LoadState,ActiveState,UnitFileState,Result'])
+    properties = dict(line.split('=', 1) for line in status.stdout.splitlines()
+                      if '=' in line) if status else {}
+    startup = ('not-installed' if properties.get('LoadState') == 'not-found'
+               else properties.get('UnitFileState') or 'unknown')
+    mount = dashboard_command(['findmnt', '-rn', '-M', str(MOUNT_DIR), '-o', 'FSTYPE'])
+    mounted = None
+    if mount and mount.returncode in (0, 1) and not mount.stderr.strip():
+        mounted = mount.returncode == 0 and mount.stdout.strip() == 'fuse.rclone'
+    return MountStatus(properties.get('ActiveState') or 'desconocido', startup, mounted,
+                       properties.get('Result', ''))
+
+
+@dataclass(frozen=True)
+class DriveQuota:
+    reachable: bool | None
+    used: int | None = None
+    total: int | None = None
+    drive_only: bool = False
+
+
+def query_quota(remote):
+    info = dashboard_command(['rclone', 'about', '--json', '--ask-password=false', '--', remote + ':'],
+                             timeout=20)
+    if not info or info.returncode:
+        unsupported = info and "doesn't support about" in info.stderr
+        return DriveQuota(None if unsupported else False)
+    try:
+        data = json.loads(info.stdout)
+    except ValueError:
+        return DriveQuota(None)
+    if not isinstance(data, dict):
+        return DriveQuota(None)
+    used, other, total, free = (
+        value if type(value) is int and 0 <= value < 2**63 else None
+        for value in (data.get(key) for key in ('used', 'other', 'total', 'free'))
+    )
+    if used is not None and other is not None:
+        return DriveQuota(True, used + other, total)
+    if total and free is not None and free <= total:
+        return DriveQuota(True, total - free, total)
+    return DriveQuota(True, used, total, used is not None)
+
+
+class DriveBridge(Gtk.ApplicationWindow):
+    def __init__(self, application=None):
+        super().__init__(title=APP_NAME, application=application)
+        self.set_default_size(1000, 660)
+        self.connect('delete-event', self.close_window)
+        self.connect('destroy', self.stop_monitoring)
         self.master = None
         self.latest_url = None
         self.busy = False
@@ -39,27 +162,61 @@ class DriveBridge(Gtk.Window):
         self.cancel_auth = threading.Event()
         self.awaiting_prompt = False
         self.prompt_key = None
-        self.theme_file = Path(GLib.get_user_config_dir()) / 'gdrivebridge' / 'theme'
+        self.config_dir = Path(GLib.get_user_config_dir()) / 'gdrivebridge'
+        self.notifications = self.read_preference('notifications', 'off') == 'on'
+        self.auto_preference = self.read_preference('autostart', 'on') != 'off'
+        self.mount_status = None
+        self.startup_busy = False
+        self.status_busy = False
+        self.log_next_status = False
+        self.monitor_source = 0
+        self.closed = False
+        self.previous_mount = None
+        self.previous_failure = False
+        self.had_mount = False
+        self.quota_request = 0
+        self.remotes_request = 0
+        self.quota_pending = False
+        self.last_quota_check = 0
+        self.remote_reachable = None
+        self.remote_failures = 0
+        self.notification_error_logged = False
+        self.theme_controls = []
         self.gtk_settings = self.get_settings()
         self.system_prefers_dark = self.gtk_settings.props.gtk_application_prefer_dark_theme
         self.ui()
         self.refresh_remotes()
         self.refresh_status()
+        self.monitor_source = GLib.timeout_add_seconds(15, self.poll_dashboard)
 
     def ui(self):
         header = Gtk.HeaderBar(title=APP_NAME, show_close_button=True)
         self.set_titlebar(header)
         icon = Gtk.Image.new_from_icon_name('folder-remote-symbolic', Gtk.IconSize.BUTTON)
         header.pack_start(icon)
+        menu_button = Gtk.MenuButton()
+        menu_button.set_image(Gtk.Image.new_from_icon_name('open-menu-symbolic', Gtk.IconSize.BUTTON))
+        menu_button.set_tooltip_text('Menú de GdriveBridge Linux')
+        menu_button.get_accessible().set_name('Menú de GdriveBridge Linux')
+        menu = Gtk.Menu()
+        exit_item = Gtk.MenuItem(label='Salir')
+        exit_item.connect('activate', self.exit_application)
+        menu.append(exit_item)
+        menu.show_all()
+        menu_button.set_popup(menu)
+        header.pack_end(menu_button)
 
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.add(box)
         self.pages = Gtk.Stack()
         self.pages.set_homogeneous(False)
-        sidebar = Gtk.StackSidebar()
-        sidebar.set_stack(self.pages)
-        sidebar.get_accessible().set_name('Navegación principal')
-        box.pack_start(sidebar, False, False, 0)
+        self.sidebar = Gtk.ListBox()
+        self.sidebar.set_size_request(156, -1)
+        self.sidebar.get_style_context().add_class('drivebridge-sidebar')
+        self.sidebar.get_accessible().set_name('Navegación principal')
+        self.sidebar.connect('row-selected', self.select_page)
+        self.pages.connect('notify::visible-child-name', self.select_sidebar_row)
+        box.pack_start(self.sidebar, False, False, 0)
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
         box.pack_start(self.pages, True, True, 0)
         self.build_home()
@@ -67,6 +224,22 @@ class DriveBridge(Gtk.Window):
         self.build_mount()
         self.build_logs()
         self.build_settings()
+        self.sidebar.select_row(self.sidebar.get_row_at_index(0))
+        self.css = Gtk.CssProvider()
+        self.css.load_from_data(DASHBOARD_CSS)
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(), self.css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def select_page(self, _sidebar, row):
+        if row and self.pages.get_visible_child_name() != row.get_name():
+            self.pages.set_visible_child_name(row.get_name())
+
+    def select_sidebar_row(self, pages, _property):
+        name = pages.get_visible_child_name()
+        for row in self.sidebar.get_children():
+            if row.get_name() == name and not row.is_selected():
+                self.sidebar.select_row(row)
+                break
 
     def section(self, name, title, scroll=True):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, border_width=20)
@@ -76,6 +249,13 @@ class DriveBridge(Gtk.Window):
             container.add(page)
         else:
             container = page
+        row = Gtk.ListBoxRow(name=name)
+        item = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, border_width=10)
+        item.pack_start(Gtk.Image.new_from_icon_name(SIDEBAR_ICONS[name], Gtk.IconSize.MENU),
+                        False, False, 0)
+        item.pack_start(Gtk.Label(label=title, xalign=0), True, True, 0)
+        row.add(item)
+        self.sidebar.add(row)
         self.pages.add_titled(container, name, title)
         return page
 
@@ -107,20 +287,72 @@ class DriveBridge(Gtk.Window):
 
     def build_home(self):
         page = self.section('home', 'Inicio')
+        heading = self.note(page, '')
+        heading.set_markup('<span size="xx-large" weight="bold">Inicio</span>')
+        content = self.dashboard_card(page)
+        identity = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        identity.pack_start(Gtk.Image.new_from_icon_name('folder-remote-symbolic', Gtk.IconSize.DND),
+                            False, False, 0)
+        title = Gtk.Label(xalign=0)
+        title.set_markup('<span size="x-large" weight="bold">Google Drive</span>')
+        identity.pack_start(title, False, False, 0)
+        self.home_status = Gtk.Label(label='Estado desconocido')
+        self.home_status.get_style_context().add_class('drivebridge-state')
+        identity.pack_start(self.home_status, False, False, 0)
+        content.pack_start(identity, False, False, 0)
+        self.home_account = self.note(content, 'Conexión seleccionada: ninguna')
+        capacity = self.note(content, '')
+        capacity.set_markup('<b>Almacenamiento</b>')
+        self.quota_bar = Gtk.ProgressBar(no_show_all=True)
+        self.quota_bar.get_style_context().add_class('drivebridge-capacity')
+        self.quota_bar.get_accessible().set_name('Uso de almacenamiento')
+        content.pack_start(self.quota_bar, False, False, 0)
+        self.quota_text = self.note(content, 'Selecciona una conexión para consultar el almacenamiento.')
+        actions = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=False,
+                              row_spacing=8, column_spacing=8, max_children_per_line=3)
+        content.pack_start(actions, False, False, 0)
+        self.open_drive = Gtk.Button(label='Abrir Google Drive')
+        self.open_drive.connect('clicked', self.open_mount)
+        for css_class in ('suggested-action', 'drivebridge-primary'):
+            self.open_drive.get_style_context().add_class(css_class)
+        self.open_drive.set_sensitive(False)
+        actions.add(self.open_drive)
+        self.reconnect_drive = Gtk.Button(label='Reconectar')
+        self.reconnect_drive.connect('clicked', self.reconnect_from_home)
+        self.reconnect_drive.set_sensitive(False)
+        actions.add(self.reconnect_drive)
+        diagnosis = Gtk.Button(label='Diagnóstico')
+        diagnosis.connect('clicked', self.diagnose_mount)
+        actions.add(diagnosis)
+
+        preferences = self.dashboard_card(page)
+        self.auto_switch = self.preference_switch(preferences, 'Conexión automática', False)
+        self.auto_switch.set_sensitive(False)
+        self.auto_handler = self.auto_switch.connect('notify::active', self.toggle_startup)
+        self.auto_hint = self.note(preferences, 'Consultando el arranque del servicio…')
+        self.auto_hint.get_style_context().add_class('dim-label')
+        self.notification_switch = self.preference_switch(preferences, 'Notificaciones', self.notifications)
+        self.notification_switch.connect('notify::active', self.toggle_notifications)
+        preferences.pack_start(Gtk.Separator(), False, False, 0)
+        self.theme_row(preferences, 'Tema')
+
+    def dashboard_card(self, page):
         card = Gtk.Frame()
+        card.get_style_context().add_class('drivebridge-card')
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, border_width=16)
         card.add(content)
         page.pack_start(card, False, False, 0)
-        title = self.note(content, '')
-        title.set_markup('<span size="x-large" weight="bold">Google Drive</span>')
-        self.home_status = self.note(content, 'Montaje: estado desconocido')
-        self.home_account = self.note(content, 'Conexión seleccionada: ninguna')
-        self.open_drive = self.button(content, 'Abrir Google Drive', self.open_mount)
-        self.open_drive.get_style_context().add_class('suggested-action')
-        self.open_drive.set_sensitive(False)
-        self.reconnect_drive = self.button(content, 'Reconectar', self.reconnect_from_home)
-        self.reconnect_drive.set_sensitive(False)
-        self.button(content, 'Diagnóstico', self.diagnose_mount)
+        return content
+
+    def preference_switch(self, page, label, enabled):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row.pack_start(Gtk.Label(label=label, xalign=0), True, True, 0)
+        switch = Gtk.Switch(active=enabled)
+        switch.get_style_context().add_class('drivebridge-toggle')
+        switch.get_accessible().set_name(label)
+        row.pack_end(switch, False, False, 0)
+        page.pack_start(row, False, False, 0)
+        return switch
 
     def open_mount(self, *_):
         try:
@@ -137,7 +369,8 @@ class DriveBridge(Gtk.Window):
 
     def diagnose_mount(self, *_):
         self.pages.set_visible_child_name('activity')
-        self.refresh_status()
+        self.refresh_status(log_status=True)
+        self.refresh_quota(force=True)
 
     def build_connect(self):
         p = self.section('accounts', 'Cuentas')
@@ -223,12 +456,12 @@ class DriveBridge(Gtk.Window):
         self.note(p, 'Selecciona la conexión autorizada y monta Google Drive en ~/GoogleDrive.')
         self.remote = Gtk.ComboBoxText()
         self.remote.get_accessible().set_name('Conexión de Google Drive')
-        self.remote.connect('changed', self.update_selected_remote)
+        self.remote_handler = self.remote.connect('changed', self.update_selected_remote)
         p.pack_start(self.remote, False, False, 0)
         self.button(p, 'Actualizar conexiones', lambda *_: self.refresh_remotes())
         self.button(p, 'Comprobar acceso a Google Drive', self.check_remote)
-        self.button(p, 'Instalar y activar montaje automático', self.install)
-        self.button(p, 'Consultar estado', lambda *_: self.refresh_status())
+        self.button(p, 'Instalar y montar Google Drive', self.install)
+        self.button(p, 'Consultar estado', lambda *_: self.refresh_status(log_status=True))
         self.status = self.note(p, 'Estado: pendiente')
         self.button(p, 'Desactivar montaje', self.uninstall)
         self.note(p, 'Antes de desactivar: cierra documentos y espera a que finalicen las subidas pendientes de la caché.')
@@ -252,19 +485,25 @@ class DriveBridge(Gtk.Window):
 
     def build_settings(self):
         page = self.section('settings', 'Ajustes')
-        self.note(page, 'Tema de la aplicación')
+        self.theme_row(page, 'Tema de la aplicación')
+        self.note(page, 'Con las notificaciones activadas, cerrar la ventana deja la app en segundo plano. '
+                        'Selecciona Salir en el menú de la cabecera para finalizarla.')
+
+    def theme_row(self, page, label):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row.pack_start(Gtk.Label(label=label, xalign=0), True, True, 0)
         theme = Gtk.ComboBoxText()
         theme.get_accessible().set_name('Tema de la aplicación')
         for mode, label in THEMES.items():
             theme.append(mode, label)
-        try:
-            saved = self.theme_file.read_text(encoding='utf-8').strip()
-        except (OSError, UnicodeError):
-            saved = 'system'
+        saved = self.read_preference('theme', 'system')
         theme.set_active_id(saved if saved in THEMES else 'system')
-        self.apply_theme(theme.get_active_id())
+        self.theme_controls.append(theme)
+        self.theme_mode = theme.get_active_id()
+        self.apply_theme(self.theme_mode)
         theme.connect('changed', self.save_theme)
-        page.pack_start(theme, False, False, 0)
+        row.pack_end(theme, False, False, 0)
+        page.pack_start(row, False, False, 0)
 
     def apply_theme(self, mode):
         prefer_dark = self.system_prefers_dark if mode == 'system' else mode == 'dark'
@@ -272,27 +511,161 @@ class DriveBridge(Gtk.Window):
 
     def save_theme(self, combo):
         mode = combo.get_active_id()
+        if mode == self.theme_mode:
+            return
+        if self.write_preference('theme', mode):
+            self.theme_mode = mode
+        mode = self.theme_mode
         self.apply_theme(mode)
+        for control in self.theme_controls:
+            control.set_active_id(mode)
+
+    def read_preference(self, name, default):
+        try:
+            return (self.config_dir / name).read_text(encoding='utf-8').strip()
+        except (OSError, UnicodeError):
+            return default
+
+    def write_preference(self, name, value):
         staging = None
         try:
-            self.theme_file.parent.mkdir(parents=True, exist_ok=True)
+            self.config_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
-                                             dir=self.theme_file.parent, delete=False) as file:
+                                             dir=self.config_dir, delete=False) as file:
                 staging = Path(file.name)
-                file.write(mode + '\n')
-            staging.replace(self.theme_file)
+                file.write(value + '\n')
+            staging.replace(self.config_dir / name)
+            return True
         except OSError as error:
             if staging is not None:
                 try:
                     staging.unlink(missing_ok=True)
                 except OSError as cleanup_error:
-                    self.log('No se pudo retirar el archivo temporal del tema: ' + str(cleanup_error))
-            self.alert('No se pudo guardar el tema: ' + str(error))
+                    self.log('No se pudo retirar la preferencia temporal: ' + str(cleanup_error))
+            self.alert('No se pudo guardar la preferencia: ' + str(error))
+            return False
 
     def update_selected_remote(self, combo):
         remote = combo.get_active_text()
         self.home_account.set_text('Conexión seleccionada: ' + (remote or 'ninguna'))
         self.reconnect_drive.set_sensitive(bool(remote))
+        self.last_quota_check = 0
+        self.remote_reachable = None
+        self.remote_failures = 0
+        self.quota_request += 1
+        self.quota_pending = False
+        self.quota_bar.hide()
+        if remote:
+            self.refresh_quota(force=True)
+        else:
+            self.quota_text.set_text('Selecciona una conexión para consultar el almacenamiento.')
+
+    def run_dashboard_task(self, task, callback):
+        def deliver(result):
+            if not self.closed:
+                callback(result)
+            return GLib.SOURCE_REMOVE
+
+        def worker():
+            GLib.idle_add(deliver, task())
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll_dashboard(self):
+        self.refresh_status()
+        if self.get_visible() or self.notifications:
+            self.refresh_quota()
+        return GLib.SOURCE_CONTINUE
+
+    def refresh_quota(self, force=False):
+        remote = self.remote.get_active_text()
+        now = time.monotonic()
+        if not remote or self.quota_pending or (not force and now - self.last_quota_check < QUOTA_INTERVAL):
+            return
+        self.quota_pending = True
+        self.last_quota_check = now
+        self.quota_request += 1
+        request = self.quota_request
+        if not self.quota_bar.get_visible():
+            self.quota_text.set_text('Consultando almacenamiento…')
+        self.run_dashboard_task(lambda: query_quota(remote), lambda quota: self.show_quota(request, quota))
+
+    def show_quota(self, request, quota):
+        if request != self.quota_request:
+            return
+        self.quota_pending = False
+        if quota.reachable is True:
+            if self.remote_reachable is False:
+                self.notify_desktop('Acceso a Google Drive recuperado', 'La conexión seleccionada vuelve a responder.')
+            self.remote_reachable = True
+            self.remote_failures = 0
+        elif quota.reachable is False:
+            self.remote_failures += 1
+            if self.remote_failures == 2 and self.remote_reachable is not False:
+                title = 'Google Drive dejó de responder' if self.remote_reachable else 'Google Drive no responde'
+                self.notify_desktop(title, 'Revisa la conexión o vuelve a autorizarla desde Cuentas.')
+                self.remote_reachable = False
+        else:
+            self.remote_failures = 0
+
+        self.quota_bar.hide()
+        if quota.reachable is False:
+            self.quota_text.set_text('No se pudo consultar el almacenamiento.')
+        elif quota.used is not None and quota.total and not quota.drive_only:
+            self.quota_bar.set_fraction(min(1, quota.used / quota.total))
+            self.quota_bar.show()
+            self.quota_text.set_text(f'{GLib.format_size(quota.used)} de {GLib.format_size(quota.total)}')
+        elif quota.used is not None:
+            scope = ' en Drive' if quota.drive_only else ' en uso'
+            self.quota_text.set_text(f'{GLib.format_size(quota.used)}{scope} · Cuota total no disponible'
+                                     if not quota.total else
+                                     f'{GLib.format_size(quota.used)} en Drive · Cuota de {GLib.format_size(quota.total)}')
+        elif quota.total:
+            self.quota_text.set_text(f'Cuota de {GLib.format_size(quota.total)} · Uso no disponible')
+        else:
+            self.quota_text.set_text('La conexión no informa su almacenamiento.')
+
+    def toggle_notifications(self, switch, _property):
+        enabled = switch.get_active()
+        if enabled == self.notifications:
+            return
+        if self.write_preference('notifications', 'on' if enabled else 'off'):
+            self.notifications = enabled
+        else:
+            switch.set_active(self.notifications)
+
+    def notify_desktop(self, title, message, urgent=False):
+        if not self.notifications:
+            return
+
+        def report_error():
+            if not self.closed and not self.notification_error_logged:
+                self.notification_error_logged = True
+                self.log('El escritorio no pudo mostrar una notificación.')
+
+        def notify_done(bus, result):
+            try:
+                bus.call_finish(result)
+            except GLib.Error:
+                report_error()
+
+        def bus_ready(_source, result):
+            if self.closed or not self.notifications:
+                return
+            try:
+                bus = Gio.bus_get_finish(result)
+            except GLib.Error:
+                report_error()
+                return
+            payload = GLib.Variant('(susssasa{sv}i)', (
+                APP_NAME, 0, 'folder-remote', title, message, [],
+                {'urgency': GLib.Variant('y', 2 if urgent else 1)}, -1,
+            ))
+            bus.call('org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+                     'org.freedesktop.Notifications', 'Notify', payload, GLib.VariantType.new('(u)'),
+                     Gio.DBusCallFlags.NONE, 5000, None, notify_done)
+
+        Gio.bus_get(Gio.BusType.SESSION, None, bus_ready)
 
     def sanitize(self, s):
         for secret in (self.client_secret.get_text(), self.client_id.get_text()):
@@ -302,6 +675,8 @@ class DriveBridge(Gtk.Window):
         return s
 
     def log(self, s):
+        if self.closed:
+            return False
         adj = self.log_scroll.get_vadjustment()
         at_bottom = adj.get_value() >= adj.get_upper() - adj.get_page_size() - 45
         b = self.log_view.get_buffer()
@@ -345,21 +720,30 @@ class DriveBridge(Gtk.Window):
         threading.Thread(target=worker, daemon=True).start()
 
     def refresh_remotes(self):
-        selected = self.remote.get_active_text()
-        self.remote.remove_all()
-        if not shutil.which('rclone'):
-            self.log('Falta rclone. Instala: sudo apt install rclone fuse3')
+        if self.closed:
             return
-        try:
-            p = subprocess.run(['rclone', 'listremotes'], capture_output=True, text=True, timeout=15)
-            names = [x[:-1] for x in p.stdout.splitlines() if x.endswith(':')]
-            for n in names:
-                self.remote.append_text(n)
+        self.remotes_request += 1
+        request = self.remotes_request
+        self.run_dashboard_task(lambda: dashboard_command(['rclone', 'listremotes', '--ask-password=false'], 15),
+                                lambda result: self.show_remotes(request, result))
+
+    def show_remotes(self, request, result):
+        if request != self.remotes_request:
+            return
+        if not result or result.returncode:
+            self.log('No se pudieron consultar las conexiones configuradas en rclone.')
+            return
+        names = [line[:-1] for line in result.stdout.splitlines() if line.endswith(':')]
+        selected = self.remote.get_active_text()
+        with self.remote.handler_block(self.remote_handler):
+            self.remote.remove_all()
+            for name in names:
+                self.remote.append_text(name)
             if names:
                 self.remote.set_active(names.index(selected) if selected in names else 0)
-            self.log('Conexiones disponibles: ' + (', '.join(names) if names else 'ninguna'))
-        except (OSError, subprocess.TimeoutExpired) as e:
-            self.log(str(e))
+        if selected != self.remote.get_active_text():
+            self.update_selected_remote(self.remote)
+        self.log('Conexiones disponibles: ' + (', '.join(names) if names else 'ninguna'))
 
     def create_connection(self, *_):
         name = self.name.get_text().strip()
@@ -625,6 +1009,8 @@ class DriveBridge(Gtk.Window):
             self.log(str(e))
 
     def finish(self):
+        if self.closed:
+            return False
         self.busy = False
         self.progress.stop()
         self.refresh_remotes()
@@ -652,52 +1038,153 @@ class DriveBridge(Gtk.Window):
         if not re.fullmatch(r'[1-9][0-9]*[KMGTP]', cache):
             self.alert('Tamaño de caché inválido. Ejemplo: 10G.')
             return
-        if self.confirm('Activar montaje automático', 'Montará ' + remote + ': en ~/GoogleDrive con caché VFS ' + mode + ' (' + cache + ').'):
-            self.async_command(['bash', str(ROOT / 'scripts/install.sh'), remote, mode, cache], self._installed, timeout=90)
+        auto = self.auto_preference
+        if self.mount_status and self.mount_status.startup in ('enabled', 'disabled'):
+            auto = self.mount_status.startup == 'enabled'
+        if self.confirm('Instalar montaje', 'Montará ' + remote + ': en ~/GoogleDrive con caché VFS '
+                        + mode + ' (' + cache + ').'):
+            self.async_command(['bash', str(ROOT / 'scripts/install.sh'), remote, mode, cache,
+                                'on' if auto else 'off'], self._installed, timeout=90)
 
     def _installed(self, ok):
-        self.refresh_status()
+        self.refresh_status(log_status=True)
         if ok:
-            self.log('Montaje automático instalado.')
+            self.log('Operación de montaje completada.')
         return False
 
-    def refresh_status(self):
-        try:
-            p = subprocess.run(['systemctl', '--user', 'is-active', SERVICE], capture_output=True, text=True, timeout=8)
-            state = p.stdout.strip() or 'desconocido'
-            mount = subprocess.run(['findmnt', '-rn', '-M', str(MOUNT_DIR), '-o', 'FSTYPE'],
-                                   capture_output=True, text=True, timeout=8)
-            if mount.returncode not in (0, 1) or mount.stderr.strip():
-                self.show_mount_status(state, 'estado desconocido')
-                self.log(mount.stderr.strip() or 'No se pudo comprobar el montaje.')
-                return
-            mounted = mount.returncode == 0 and mount.stdout.strip() == 'fuse.rclone'
-            self.show_mount_status(state, 'activo' if mounted else 'no detectado', mounted)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            self.show_mount_status('desconocido', 'estado desconocido')
-            self.log(str(e))
+    def refresh_status(self, log_status=False):
+        if self.closed:
+            return
+        self.log_next_status = log_status or self.log_next_status
+        if self.status_busy or self.startup_busy:
+            return
+        self.status_busy = True
+        self.auto_switch.set_sensitive(False)
+        self.run_dashboard_task(query_mount_status, self.show_mount_status)
 
-    def show_mount_status(self, service, mount, mounted=False):
-        label = f'Servicio: {service} · Montaje: {mount}'
+    def show_mount_status(self, status):
+        changed = status != self.mount_status
+        self.mount_status = status
+        self.status_busy = False
+        caption = {True: 'Montado', False: 'Sin montaje', None: 'Estado desconocido'}[status.mounted]
+        if status.service == 'failed' and not status.mounted:
+            caption = 'Error de montaje'
+        label = f'Servicio: {status.service} · Montaje: {caption.lower()}'
+        if status.result and status.result != 'success':
+            label += f' · Resultado: {status.result}'
         self.status.set_text(label)
-        self.home_status.set_text(label)
-        self.open_drive.set_sensitive(mounted)
-        self.log(label)
+        self.home_status.set_text(caption)
+        context = self.home_status.get_style_context()
+        context.remove_class('drivebridge-ready')
+        context.remove_class('drivebridge-warning')
+        if status.mounted:
+            context.add_class('drivebridge-ready')
+        elif status.service == 'failed':
+            context.add_class('drivebridge-warning')
+        self.open_drive.set_sensitive(status.mounted is True)
+        if changed or self.log_next_status:
+            self.log(label)
+        self.log_next_status = False
+        self.update_startup_control()
+        self.report_mount_change(status)
+
+    def report_mount_change(self, status):
+        if status.service == 'failed' and not self.previous_failure:
+            body = ('El servicio agotó el límite de arranques. Consulta Actividad.'
+                    if status.result == 'start-limit-hit' else 'El servicio de montaje falló. Consulta Actividad.')
+            self.notify_desktop('Error de montaje', body, urgent=True)
+        elif status.mounted is False and self.previous_mount is True:
+            self.notify_desktop('Montaje desconectado', 'Google Drive ya no está montado.')
+        elif status.mounted is True and self.previous_mount is False and self.had_mount:
+            self.notify_desktop('Montaje recuperado', 'Google Drive vuelve a estar disponible en el escritorio.')
+        if status.mounted is True:
+            self.had_mount = True
+        if status.mounted is not None:
+            self.previous_mount = status.mounted
+        if status.service != 'desconocido':
+            self.previous_failure = status.service == 'failed'
+
+    def update_startup_control(self):
+        startup = self.mount_status.startup
+        if startup == 'not-installed':
+            enabled = self.auto_preference
+            hint = 'Esta preferencia se aplicará al instalar el montaje.'
+        elif startup in ('enabled', 'disabled'):
+            enabled = startup == 'enabled'
+            hint = 'Se aplica al iniciar sesión. El montaje actual continúa como está.'
+        else:
+            enabled = False
+            hint = 'El estado de arranque del servicio no se puede modificar desde aquí.'
+        with self.auto_switch.handler_block(self.auto_handler):
+            self.auto_switch.set_active(enabled)
+        self.auto_switch.set_sensitive(startup in ('enabled', 'disabled', 'not-installed'))
+        self.auto_hint.set_text(hint)
+
+    def toggle_startup(self, switch, _property):
+        if self.mount_status is None or self.startup_busy or self.status_busy:
+            return
+        startup = self.mount_status.startup
+        enabled = switch.get_active()
+        if startup == 'not-installed':
+            if self.write_preference('autostart', 'on' if enabled else 'off'):
+                self.auto_preference = enabled
+            self.update_startup_control()
+        elif startup in ('enabled', 'disabled') and enabled != (startup == 'enabled'):
+            self.startup_busy = True
+            switch.set_sensitive(False)
+            self.auto_hint.set_text('Guardando la conexión automática…')
+            action = 'enable' if enabled else 'disable'
+            self.run_dashboard_task(lambda: dashboard_command([*SYSTEMCTL, action, SERVICE]),
+                                    lambda result: self.startup_changed(enabled, result))
+
+    def startup_changed(self, enabled, result):
+        self.startup_busy = False
+        if result and result.returncode == 0:
+            if self.write_preference('autostart', 'on' if enabled else 'off'):
+                self.auto_preference = enabled
+        else:
+            self.alert('No se pudo cambiar el arranque del servicio. Se consultará su estado actual.')
+        self.refresh_status(log_status=True)
 
     def uninstall(self, *_):
         if self.confirm('Desactivar montaje', 'Cierra ONLYOFFICE y asegúrate de que todas las escrituras pendientes se han subido.'):
             self.async_command(['bash', str(ROOT / 'scripts/uninstall.sh'), '--yes'], self._installed)
 
-    def on_close(self, *_):
+    def close_window(self, *_):
+        if self.notifications and not self.busy:
+            self.hide()
+        else:
+            self.exit_application()
+        return True
+
+    def exit_application(self, *_):
         if self.busy and not self.confirm('Autorización en curso', 'Cerrar cancelará la autorización. ¿Salir?'):
-            return True
+            return
         if self.busy:
             self.cancel_auth.set()
             if self.auth_proc is not None and self.auth_proc.poll() is None:
                 self.auth_proc.terminate()
-        Gtk.main_quit()
-        return False
+        self.destroy()
+
+    def stop_monitoring(self, *_):
+        self.closed = True
+        if self.monitor_source:
+            GLib.source_remove(self.monitor_source)
+            self.monitor_source = 0
+        Gtk.StyleContext.remove_provider_for_screen(self.get_screen(), self.css)
+
+
+def activate(application):
+    windows = application.get_windows()
+    if windows:
+        window = windows[0]
+    else:
+        window = DriveBridge(application)
+        window.show_all()
+    window.present()
+
 
 if __name__ == '__main__':
-    DriveBridge().show_all()
-    Gtk.main()
+    app = Gtk.Application(application_id=APP_ID)
+    app.connect('activate', activate)
+    raise SystemExit(app.run())
