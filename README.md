@@ -2,7 +2,7 @@
 
 <img src="assets/gdrivebridge-linux.png" alt="Logo de GdriveBridge Linux" width="72">
 
-Asistente gráfico GTK3 para integrar **Google Drive con Ubuntu 26.04**, Nautilus y ONLYOFFICE mediante rclone, FUSE y systemd de usuario.
+Asistente gráfico GTK3 para montar **Google Drive en Ubuntu 26.04** y abrirlo desde Nautilus mediante rclone, FUSE y systemd de usuario.
 
 La versión preliminar **0.4.0 RC1** está disponible para Ubuntu. [Descarga y notas de la versión](https://github.com/link2825/DriveBridge-Linux/releases/tag/v0.4.0-rc1).
 
@@ -48,7 +48,7 @@ Cada servicio systemd usa `Type=notify` y `Restart=on-failure`. Se inicia con la
 
 ## Limitaciones
 
-No se garantiza compatibilidad completa con todos los formatos de Microsoft Office ni edición simultánea. Una interrupción de red puede retrasar subidas. La app requiere entorno gráfico y no instala automáticamente ONLYOFFICE. La instalación en otras distribuciones no está validada.
+No se garantiza compatibilidad completa con todos los formatos de Microsoft Office ni edición simultánea. Una interrupción de red puede retrasar subidas. La app requiere un entorno gráfico. La instalación en otras distribuciones no está validada.
 
 ## Archivos
 
