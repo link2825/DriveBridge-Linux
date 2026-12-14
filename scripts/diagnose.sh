@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -u
-echo '== Versiones =='
+trap 'printf "%s\n" "========== FIN DEL RESULTADO =========="' EXIT
+printf '%s\n' '========== INICIO DEL RESULTADO =========='
+source "$(dirname -- "$0")/mount-profile.sh"
+mount_profile "${1:-legacy}" "${2:-}" || exit 1
 rclone version | head -n 2
-echo '== Servicio =='
-systemctl --user is-enabled drivebridge-rclone.service || true
-systemctl --user is-active drivebridge-rclone.service || true
-echo '== Montaje =='
-findmnt -T "$HOME/GoogleDrive" || true
-echo '== Errores recientes (revisar antes de compartir) =='
-journalctl --user -u drivebridge-rclone.service -p err -n 10 --no-pager || true
+systemctl --user status "$UNIT" --no-pager || true
+findmnt --mountpoint "$MOUNT_DIR" || true
+journalctl --user -u "$UNIT" -n 30 --no-pager || true
+echo 'Revisa los registros antes de compartirlos: pueden contener nombres y rutas personales.'

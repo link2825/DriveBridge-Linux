@@ -1,0 +1,10 @@
+debian/bin/gdrivebridge-linux usr/bin
+drivebridge.py usr/lib/gdrivebridge-linux
+updates.py usr/lib/gdrivebridge-linux
+usr/lib/gdrivebridge-linux/version
+assets/gdrivebridge-linux.png usr/share/gdrivebridge-linux
+scripts/diagnose.sh usr/lib/gdrivebridge-linux/scripts
+scripts/install.sh usr/lib/gdrivebridge-linux/scripts
+scripts/mount-profile.sh usr/lib/gdrivebridge-linux/scripts
+scripts/uninstall.sh usr/lib/gdrivebridge-linux/scripts
+debian/io.github.link2825.GdriveBridgeLinux.desktop usr/share/applications

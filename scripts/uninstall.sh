@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-SERVICE="$HOME/.config/systemd/user/drivebridge-rclone.service"
-if [[ "${1:-}" != "--yes" ]]; then
-  echo 'Cierra documentos y verifica cargas pendientes.'
-  read -r -p '¿Detener y eliminar el servicio? [s/N] ' reply
-  [[ "$reply" == [sS] ]] || exit 0
+source "$(dirname -- "$0")/mount-profile.sh"
+PROFILE=legacy; REMOTE=''; CONFIRMED=no
+while (($#)); do
+    case "$1" in
+        --yes) CONFIRMED=yes; shift ;;
+        --account) PROFILE=account; REMOTE="${2:-}"; shift 2 ;;
+        *) echo 'Parámetros inválidos.'; exit 1 ;;
+    esac
+done
+mount_profile "$PROFILE" "$REMOTE"
+if [[ $CONFIRMED != yes ]]; then
+    zenity --question --text='Cierra documentos y comprueba que finalizaron las subidas. ¿Retirar este montaje?' || exit 1
 fi
-systemctl --user disable --now drivebridge-rclone.service || true
-rm -f "$SERVICE"
+lock_mount_profile
+[[ -f "$UNIT_FILE" && ! -L "$UNIT_FILE" ]] || { echo 'No se encontró la unidad instalada por GdriveBridge.'; exit 1; }
+systemctl --user disable --now "$UNIT"
+if mountpoint -q "$MOUNT_DIR"; then echo 'No se pudo desmontar; se conserva la unidad.'; exit 1; fi
+rm -- "$UNIT_FILE"
 systemctl --user daemon-reload
-echo 'Servicio eliminado. No se borraron credenciales, caché ni archivos de Drive.'
+echo 'Se conservaron credenciales, caché y archivos.'
