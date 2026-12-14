@@ -17,7 +17,8 @@ SERVICE="$HOME/.config/systemd/user/drivebridge-rclone.service"
 cat > "$SERVICE" <<UNIT
 [Unit]
 Description=Google Drive - Nautilus Drive Integracion
-StartLimitIntervalSec=0
+StartLimitIntervalSec=300
+StartLimitBurst=5
 [Service]
 Type=notify
 ExecStart=/usr/bin/rclone mount ${REMOTE}: %h/GoogleDrive --config=%h/.config/rclone/rclone.conf --vfs-cache-mode=$MODE --vfs-cache-max-size=$SIZE --vfs-cache-max-age=24h --vfs-write-back=10s --buffer-size=32M --dir-cache-time=24h --poll-interval=1m --cache-dir=%h/.cache/rclone-vfs
