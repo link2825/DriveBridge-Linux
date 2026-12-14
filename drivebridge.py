@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""DriveBridge Linux 0.2 — GTK3 GUI for rclone Drive mounts (beta)."""
+"""GdriveBridge Linux — GTK3 desktop integration for Google Drive."""
 import os
 import pty
 import re
 import select
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import webbrowser
@@ -21,13 +22,15 @@ from gi.repository import Gtk, GLib
 
 ROOT = Path(__file__).resolve().parent
 SERVICE = 'drivebridge-rclone.service'
+APP_NAME = 'GdriveBridge Linux'
+MOUNT_DIR = Path.home() / 'GoogleDrive'
+THEMES = {'system': 'Automático', 'light': 'Claro', 'dark': 'Oscuro'}
 URL_RE = re.compile(r'https?://(?:127\.0\.0\.1|localhost)(?::\d+)?/[^\s\x1b]*|https://accounts\.google\.com/[^\s\x1b]*')
 
 class DriveBridge(Gtk.Window):
     def __init__(self):
-        super().__init__(title='DriveBridge Linux · 0.3.0 Beta')
-        self.set_default_size(830, 650)
-        self.set_border_width(16)
+        super().__init__(title=APP_NAME)
+        self.set_default_size(880, 650)
         self.connect('destroy', self.on_close)
         self.master = None
         self.latest_url = None
@@ -36,31 +39,44 @@ class DriveBridge(Gtk.Window):
         self.cancel_auth = threading.Event()
         self.awaiting_prompt = False
         self.prompt_key = None
+        self.theme_file = Path(GLib.get_user_config_dir()) / 'gdrivebridge' / 'theme'
+        self.gtk_settings = self.get_settings()
+        self.system_prefers_dark = self.gtk_settings.props.gtk_application_prefer_dark_theme
         self.ui()
         self.refresh_remotes()
         self.refresh_status()
 
     def ui(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        header = Gtk.HeaderBar(title=APP_NAME, show_close_button=True)
+        self.set_titlebar(header)
+        icon = Gtk.Image.new_from_icon_name('folder-remote-symbolic', Gtk.IconSize.BUTTON)
+        header.pack_start(icon)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.add(box)
-        heading = Gtk.Label()
-        heading.set_markup('<span size="xx-large" weight="bold">DriveBridge Linux</span>')
-        heading.set_xalign(0)
-        box.pack_start(heading, False, False, 0)
-        tagline = Gtk.Label(label='Google Drive en Nautilus y ONLYOFFICE · asistente gráfico de configuración')
-        tagline.set_xalign(0)
-        box.pack_start(tagline, False, False, 0)
-        self.tabs = Gtk.Notebook()
-        box.pack_start(self.tabs, True, True, 0)
+        self.pages = Gtk.Stack()
+        self.pages.set_homogeneous(False)
+        sidebar = Gtk.StackSidebar()
+        sidebar.set_stack(self.pages)
+        sidebar.get_accessible().set_name('Navegación principal')
+        box.pack_start(sidebar, False, False, 0)
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
+        box.pack_start(self.pages, True, True, 0)
+        self.build_home()
         self.build_connect()
-        self.build_form()
         self.build_mount()
         self.build_logs()
+        self.build_settings()
 
-    def section(self, name):
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        page.set_border_width(15)
-        self.tabs.append_page(page, Gtk.Label(label=name))
+    def section(self, name, title, scroll=True):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, border_width=20)
+        if scroll:
+            container = Gtk.ScrolledWindow()
+            container.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            container.add(page)
+        else:
+            container = page
+        self.pages.add_titled(container, name, title)
         return page
 
     def field(self, page, label, placeholder='', secret=False):
@@ -71,6 +87,7 @@ class DriveBridge(Gtk.Window):
         entry = Gtk.Entry()
         entry.set_placeholder_text(placeholder)
         entry.set_visibility(not secret)
+        entry.get_accessible().set_name(label)
         row.pack_start(entry, False, False, 0)
         page.pack_start(row, False, False, 0)
         return entry
@@ -88,9 +105,43 @@ class DriveBridge(Gtk.Window):
         page.pack_start(label, False, False, 0)
         return label
 
+    def build_home(self):
+        page = self.section('home', 'Inicio')
+        card = Gtk.Frame()
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, border_width=16)
+        card.add(content)
+        page.pack_start(card, False, False, 0)
+        title = self.note(content, '')
+        title.set_markup('<span size="x-large" weight="bold">Google Drive</span>')
+        self.home_status = self.note(content, 'Montaje: estado desconocido')
+        self.home_account = self.note(content, 'Conexión seleccionada: ninguna')
+        self.open_drive = self.button(content, 'Abrir Google Drive', self.open_mount)
+        self.open_drive.get_style_context().add_class('suggested-action')
+        self.open_drive.set_sensitive(False)
+        self.reconnect_drive = self.button(content, 'Reconectar', self.reconnect_from_home)
+        self.reconnect_drive.set_sensitive(False)
+        self.button(content, 'Diagnóstico', self.diagnose_mount)
+
+    def open_mount(self, *_):
+        try:
+            Gtk.show_uri_on_window(self, MOUNT_DIR.as_uri(), Gtk.get_current_event_time())
+        except GLib.Error as error:
+            self.alert('No se pudo abrir el montaje: ' + error.message)
+
+    def reconnect_from_home(self, *_):
+        remote = self.remote.get_active_text()
+        if remote:
+            self.name.set_text(remote)
+            self.pages.set_visible_child_name('accounts')
+            self.reconnect_existing()
+
+    def diagnose_mount(self, *_):
+        self.pages.set_visible_child_name('activity')
+        self.refresh_status()
+
     def build_connect(self):
-        p = self.section('1 · Conectar Google')
-        self.note(p, 'Crea una conexión con credenciales OAuth de escritorio propias. Completa antes la pestaña «2 · Formulario» para personalizar las respuestas.')
+        p = self.section('accounts', 'Cuentas')
+        self.note(p, 'Crea una conexión con credenciales OAuth de escritorio propias.')
         self.shared_drive = Gtk.CheckButton(label='Usar unidad compartida de Google Workspace (Shared Drive)')
         p.pack_start(self.shared_drive, False, False, 0)
         self.note(p, 'Sigue los pasos en orden: crea un proyecto, habilita Drive API, configura consentimiento OAuth y genera las credenciales de escritorio.')
@@ -104,6 +155,7 @@ class DriveBridge(Gtk.Window):
         self.client_id = self.field(p, 'Client ID (Google Cloud)', 'ID del cliente OAuth2')
         self.client_secret = self.field(p, 'Client Secret (Google Cloud)', 'Secreto OAuth2', secret=True)
         self.note(p, 'Tus credenciales se guardan únicamente en la configuración local de rclone. No se envían a DriveBridge ni a GitHub.')
+        self.build_form(p)
         self.button(p, 'Crear conexión y autorizar en Google', self.create_connection)
         self.button(p, 'Autorizar conexión existente (sin crear otra)', self.reconnect_existing)
         self.note(p, 'Si Google solicita permisos, usa el navegador. En caso de preguntas adicionales de rclone, responde abajo.')
@@ -115,16 +167,13 @@ class DriveBridge(Gtk.Window):
         self.progress = Gtk.Spinner()
         p.pack_start(self.progress, False, False, 0)
 
-    def build_form(self):
+    def build_form(self, page):
         """Declarative configuration: collect answers before running rclone."""
-        p = self.section('2 · Formulario')
-        sc = Gtk.ScrolledWindow()
-        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        p.pack_start(sc, True, True, 0)
+        options = Gtk.Expander(label='Configuración avanzada')
+        page.pack_start(options, False, False, 0)
         inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         inner.set_border_width(8)
-        sc.add(inner)
-        self.note(inner, 'Responde aquí antes de conectar. DriveBridge utilizará estas opciones para configurar rclone y el montaje. Las preguntas imprevistas se mostrarán en un diálogo.')
+        options.add(inner)
         self.note(inner, 'Tipo de almacenamiento')
         self.drive_type = Gtk.ComboBoxText()
         self.drive_type.append('personal', 'Mi unidad personal de Google Drive')
@@ -157,7 +206,6 @@ class DriveBridge(Gtk.Window):
         self.cache_size.set_text('10G')
         self.note(inner, 'Cuando rclone presente una pregunta desconocida, DriveBridge no asumirá una respuesta: mostrará una ventana interactiva.')
         self.button(inner, 'Aplicar formulario y comenzar autorización', self.apply_form)
-        self.button(inner, 'Abrir configuración de conexión', lambda *_: self.tabs.set_current_page(0))
 
     def sync_drive_type(self, *_):
         self.shared_drive.set_active(self.drive_type.get_active_id() == 'shared')
@@ -168,13 +216,14 @@ class DriveBridge(Gtk.Window):
             self.alert('No se detectó una sesión gráfica. Selecciona autorización manual.')
             return
         self.log('Preferencias del formulario aplicadas: tipo de unidad, autorización, permisos y caché.')
-        self.tabs.set_current_page(0)
         self.create_connection()
 
     def build_mount(self):
-        p = self.section('3 · Montaje')
+        p = self.section('mount', 'Montaje')
         self.note(p, 'Selecciona la conexión autorizada y monta Google Drive en ~/GoogleDrive.')
         self.remote = Gtk.ComboBoxText()
+        self.remote.get_accessible().set_name('Conexión de Google Drive')
+        self.remote.connect('changed', self.update_selected_remote)
         p.pack_start(self.remote, False, False, 0)
         self.button(p, 'Actualizar conexiones', lambda *_: self.refresh_remotes())
         self.button(p, 'Comprobar acceso a Google Drive', self.check_remote)
@@ -185,7 +234,7 @@ class DriveBridge(Gtk.Window):
         self.note(p, 'Antes de desactivar: cierra documentos y espera a que finalicen las subidas pendientes de la caché.')
 
     def build_logs(self):
-        p = self.section('4 · Actividad')
+        p = self.section('activity', 'Actividad', scroll=False)
         self.note(p, 'Registro de eventos. Los secretos OAuth se ocultan; revisa cualquier captura antes de compartirla.')
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
@@ -200,6 +249,50 @@ class DriveBridge(Gtk.Window):
         p.pack_start(scroll, True, True, 0)
         self.button(p, 'Ir al final del registro', self.scroll_log_to_end)
         self.button(p, 'Limpiar registro', lambda *_: self.log_view.get_buffer().set_text(''))
+
+    def build_settings(self):
+        page = self.section('settings', 'Ajustes')
+        self.note(page, 'Tema de la aplicación')
+        theme = Gtk.ComboBoxText()
+        theme.get_accessible().set_name('Tema de la aplicación')
+        for mode, label in THEMES.items():
+            theme.append(mode, label)
+        try:
+            saved = self.theme_file.read_text(encoding='utf-8').strip()
+        except (OSError, UnicodeError):
+            saved = 'system'
+        theme.set_active_id(saved if saved in THEMES else 'system')
+        self.apply_theme(theme.get_active_id())
+        theme.connect('changed', self.save_theme)
+        page.pack_start(theme, False, False, 0)
+
+    def apply_theme(self, mode):
+        prefer_dark = self.system_prefers_dark if mode == 'system' else mode == 'dark'
+        self.gtk_settings.props.gtk_application_prefer_dark_theme = prefer_dark
+
+    def save_theme(self, combo):
+        mode = combo.get_active_id()
+        self.apply_theme(mode)
+        staging = None
+        try:
+            self.theme_file.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                             dir=self.theme_file.parent, delete=False) as file:
+                staging = Path(file.name)
+                file.write(mode + '\n')
+            staging.replace(self.theme_file)
+        except OSError as error:
+            if staging is not None:
+                try:
+                    staging.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    self.log('No se pudo retirar el archivo temporal del tema: ' + str(cleanup_error))
+            self.alert('No se pudo guardar el tema: ' + str(error))
+
+    def update_selected_remote(self, combo):
+        remote = combo.get_active_text()
+        self.home_account.set_text('Conexión seleccionada: ' + (remote or 'ninguna'))
+        self.reconnect_drive.set_sensitive(bool(remote))
 
     def sanitize(self, s):
         for secret in (self.client_secret.get_text(), self.client_id.get_text()):
@@ -218,6 +311,8 @@ class DriveBridge(Gtk.Window):
         return False
 
     def scroll_log_to_end(self, *_):
+        if not self.log_view.get_mapped():
+            return False
         b = self.log_view.get_buffer()
         self.log_view.scroll_to_iter(b.get_end_iter(), 0.0, False, 0, 0)
         return False
@@ -250,6 +345,7 @@ class DriveBridge(Gtk.Window):
         threading.Thread(target=worker, daemon=True).start()
 
     def refresh_remotes(self):
+        selected = self.remote.get_active_text()
         self.remote.remove_all()
         if not shutil.which('rclone'):
             self.log('Falta rclone. Instala: sudo apt install rclone fuse3')
@@ -260,7 +356,7 @@ class DriveBridge(Gtk.Window):
             for n in names:
                 self.remote.append_text(n)
             if names:
-                self.remote.set_active(0)
+                self.remote.set_active(names.index(selected) if selected in names else 0)
             self.log('Conexiones disponibles: ' + (', '.join(names) if names else 'ninguna'))
         except (OSError, subprocess.TimeoutExpired) as e:
             self.log(str(e))
@@ -569,13 +665,24 @@ class DriveBridge(Gtk.Window):
         try:
             p = subprocess.run(['systemctl', '--user', 'is-active', SERVICE], capture_output=True, text=True, timeout=8)
             state = p.stdout.strip() or 'desconocido'
-            mounted = subprocess.run(['findmnt', '-rn', '-T', str(Path.home() / 'GoogleDrive'), '-o', 'FSTYPE'],
-                                     capture_output=True, text=True, timeout=8).stdout.strip()
-            label = 'Servicio: %s · Montaje: %s' % (state, 'activo' if mounted == 'fuse.rclone' else 'no detectado')
-            self.status.set_text(label)
-            self.log(label)
+            mount = subprocess.run(['findmnt', '-rn', '-M', str(MOUNT_DIR), '-o', 'FSTYPE'],
+                                   capture_output=True, text=True, timeout=8)
+            if mount.returncode not in (0, 1) or mount.stderr.strip():
+                self.show_mount_status(state, 'estado desconocido')
+                self.log(mount.stderr.strip() or 'No se pudo comprobar el montaje.')
+                return
+            mounted = mount.returncode == 0 and mount.stdout.strip() == 'fuse.rclone'
+            self.show_mount_status(state, 'activo' if mounted else 'no detectado', mounted)
         except (OSError, subprocess.TimeoutExpired) as e:
+            self.show_mount_status('desconocido', 'estado desconocido')
             self.log(str(e))
+
+    def show_mount_status(self, service, mount, mounted=False):
+        label = f'Servicio: {service} · Montaje: {mount}'
+        self.status.set_text(label)
+        self.home_status.set_text(label)
+        self.open_drive.set_sensitive(mounted)
+        self.log(label)
 
     def uninstall(self, *_):
         if self.confirm('Desactivar montaje', 'Cierra ONLYOFFICE y asegúrate de que todas las escrituras pendientes se han subido.'):
