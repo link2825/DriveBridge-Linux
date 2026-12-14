@@ -1,22 +1,27 @@
-# DriveBridge Linux
+# GdriveBridge Linux
+
+<img src="assets/gdrivebridge-linux.png" alt="Logo de GdriveBridge Linux" width="72">
 
 Asistente gráfico GTK3 para integrar **Google Drive con Ubuntu 26.04**, Nautilus y ONLYOFFICE mediante rclone, FUSE y systemd de usuario.
 
-> **Estado: beta inicial.** El flujo de montaje se reprodujo manualmente en Ubuntu 26.04, pero esta aplicación gráfica aún necesita pruebas en equipos de terceros. No es un cliente oficial de Google.
+La versión preliminar **0.4.0 RC1** está disponible para Ubuntu. [Descarga y notas de la versión](https://github.com/link2825/DriveBridge-Linux/releases/tag/v0.4.0-rc1).
+
+![Inicio de GdriveBridge Linux con Google Drive montado, su cuota y la conexión automática](docs/images/rc1/inicio.png)
 
 ## Instalación
 
+Descarga el paquete Debian de la página de la versión y ejecuta este comando desde la carpeta de descarga.
+
 ```bash
-sudo apt update
-sudo apt install rclone fuse3 python3-gi gir1.2-gtk-3.0
-python3 drivebridge.py
+sudo apt install ./gdrivebridge-linux_0.4.0.rc1-2_all.deb
 ```
 
-1. Pulsa **Configurar Google** para ejecutar `rclone config` en una terminal.
-2. Crea un remoto de tipo `drive`. Para evitar límites de la aplicación compartida, crea tus propias credenciales OAuth de tipo **Desktop** en Google Cloud y habilita Google Drive API.
-3. Agrega tu cuenta a **usuarios de prueba** si el proyecto OAuth está en modo Prueba. En ese modo pueden existir restricciones de autorización y caducidad de tokens; consulta la documentación de Google.
-4. Autoriza el navegador, elige la conexión en **Montaje** y pulsa **Instalar y montar Google Drive**.
-5. Usa **Abrir Google Drive** o abre `~/GoogleDrives/<conexión>` desde Nautilus.
+Abre **GdriveBridge Linux** desde el menú de aplicaciones. Si ya tienes una conexión de rclone, selecciónala en **Inicio**.
+
+1. Para agregar una cuenta, abre **Cuentas** y sigue los pasos de Google Cloud. Habilita Google Drive API y crea credenciales OAuth de tipo **Aplicación de escritorio**. Si el proyecto está en modo Prueba, agrega la cuenta como usuario de prueba. [Guía de Google Cloud](docs/GOOGLE_CLOUD.md)
+2. Introduce un nombre de conexión y las credenciales, pulsa **Crear conexión y autorizar en Google** y completa la autorización en el navegador.
+3. Elige la conexión en **Montaje** y pulsa **Instalar y montar Google Drive**.
+4. Desde **Inicio**, pulsa **Abrir Google Drive** para acceder a tus archivos en Nautilus.
 
 ## Varias conexiones
 
@@ -55,13 +60,21 @@ No se garantiza compatibilidad completa con todos los formatos de Microsoft Offi
 
 Licencia MIT. Contribuciones y pruebas bienvenidas.
 
-## Evidencias visuales seguras
+## Capturas de 0.4.0 RC1
 
-Estas ilustraciones son **recreaciones anonimizadas**, basadas en los resultados de la instalación. No se publican capturas originales porque contienen credenciales OAuth, tokens, identificadores y datos personales.
+### Cuentas
 
-![OAuth](docs/images/oauth.png)
-![Montaje](docs/images/mount.png)
-![Servicio](docs/images/service.png)
+![Pasos de Google Cloud y formulario de autorización con los campos OAuth vacíos](docs/images/rc1/cuentas.png)
+
+### Actividad
+
+![Registro de actividad con el servicio activo y Google Drive montado](docs/images/rc1/actividad.png)
+
+### Ajustes
+
+![Ajustes de tema y búsqueda automática y manual de actualizaciones](docs/images/rc1/ajustes.png)
+
+Ilustraciones del flujo anterior de [OAuth](docs/images/oauth.png), [montaje](docs/images/mount.png) y [servicio](docs/images/service.png).
 
 ## Pendiente: OAuth y reautorización a los siete días
 
