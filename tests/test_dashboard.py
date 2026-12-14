@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from drivebridge import (DriveBridge, DriveQuota, Gio, GLib, Gtk, MOUNT_DIR, MountStatus,
-                         RECOVERY_DELAY, RECOVERY_STABLE, query_mount_status, query_quota,
+from drivebridge import (DriveBridge, DriveQuota, Gio, GLib, Gtk, LEGACY_TARGET, MOUNT_DIR, MountStatus,
+                         RECOVERY_DELAY, RECOVERY_STABLE, account_target, query_mount_status, query_quota,
                          request_mount_recovery)
 
 
@@ -29,11 +29,22 @@ class DashboardTests(unittest.TestCase):
             self.window = DriveBridge()
         self.enterContext(patch.object(self.window, 'run_dashboard_task',
                                        side_effect=lambda task, callback: callback(task())))
+        self.enterContext(patch('drivebridge.mount_snapshot', side_effect=self.simulate_mount_snapshot))
         self.quota = self.enterContext(patch('drivebridge.query_quota', return_value=DriveQuota(True)))
         self.addCleanup(self.window.destroy)
         self.window.show_all()
         while Gtk.events_pending():
             Gtk.main_iteration_do(False)
+
+    def simulate_mount_snapshot(self, names):
+        owner = self.window.legacy_owner
+        targets = [LEGACY_TARGET, *(account_target(name) for name in names if name != owner)]
+        return owner, {target: self.window.mount_statuses.get(target, MountStatus('inactive', 'not-installed', False))
+                       for target in targets}
+
+    def show_connections(self, *names):
+        result = subprocess.CompletedProcess([], 0, ''.join(name + ':\n' for name in names), '')
+        self.window.show_remotes(self.window.remotes_request, result)
 
     def test_sidebar_opens_all_sections(self):
         expected = ['home', 'accounts', 'mount', 'activity', 'settings']
@@ -49,10 +60,9 @@ class DashboardTests(unittest.TestCase):
 
     def test_dashboard_reconnects_selected_remote(self):
         self.assertFalse(self.window.reconnect_drive.get_sensitive())
-        self.window.remote.append_text('DriveDePrueba')
-        self.window.remote.set_active(0)
+        self.show_connections('DriveDePrueba')
         self.assertTrue(self.window.reconnect_drive.get_sensitive())
-        self.assertIn('DriveDePrueba', self.window.home_account.get_text())
+        self.assertEqual(self.window.home_remote.get_active_text(), 'DriveDePrueba')
         with patch.object(self.window, 'reconnect_existing') as reconnect:
             self.window.reconnect_drive.clicked()
         reconnect.assert_called_once_with()
@@ -64,15 +74,16 @@ class DashboardTests(unittest.TestCase):
         service = subprocess.CompletedProcess([], 0, 'LoadState=loaded\nActiveState=active\n'
                                                'UnitFileState=enabled\nResult=success\n', '')
         mount = subprocess.CompletedProcess([], 0, 'fuse.rclone\n', '')
-        with patch('drivebridge.subprocess.run', side_effect=[service, mount]) as run:
-            self.window.refresh_status()
-        self.assertIn('-M', run.call_args.args[0])
-        self.assertTrue(self.window.open_drive.get_sensitive())
-        with patch.object(Gtk, 'show_uri_on_window') as open_uri:
-            self.window.open_drive.clicked()
-        self.assertEqual(open_uri.call_args.args[1], MOUNT_DIR.as_uri())
-        with patch('drivebridge.subprocess.run', side_effect=[service, OSError('fallo simulado')]):
-            self.window.diagnose_mount()
+        with patch('drivebridge.mount_snapshot', side_effect=lambda _: (None, {LEGACY_TARGET: query_mount_status()})):
+            with patch('drivebridge.subprocess.run', side_effect=[service, mount]) as run:
+                self.window.refresh_status()
+            self.assertIn('-M', run.call_args.args[0])
+            self.assertTrue(self.window.open_drive.get_sensitive())
+            with patch.object(Gtk, 'show_uri_on_window') as open_uri:
+                self.window.open_drive.clicked()
+            self.assertEqual(open_uri.call_args.args[1], MOUNT_DIR.as_uri())
+            with patch('drivebridge.subprocess.run', side_effect=[service, OSError('fallo simulado')]):
+                self.window.diagnose_mount()
         self.assertEqual(self.window.pages.get_visible_child_name(), 'activity')
         self.assertFalse(self.window.open_drive.get_sensitive())
         self.assertEqual(self.window.home_status.get_text(), 'Estado desconocido')
@@ -128,14 +139,14 @@ class DashboardTests(unittest.TestCase):
         self.window.remote.set_active(0)
         with patch.object(self.window, 'confirm', return_value=True), patch.object(self.window, 'async_command') as run:
             self.window.install()
-        self.assertEqual(run.call_args.args[0][-1], 'off')
+        self.assertEqual(run.call_args.args[0][-2:], ['off', 'account'])
 
     def test_autostart_of_existing_unit_preserves_current_mount(self):
         self.window.show_mount_status(MountStatus('active', 'enabled', True))
         old_mount = self.window.open_drive.get_sensitive()
         after = MountStatus('active', 'disabled', True)
         with patch('drivebridge.dashboard_command', return_value=subprocess.CompletedProcess([], 0)) as command, \
-             patch('drivebridge.query_mount_status', return_value=after):
+             patch('drivebridge.mount_snapshot', return_value=(None, {LEGACY_TARGET: after})):
             self.window.auto_switch.set_active(False)
         command.assert_called_once_with(['systemctl', '--user', 'disable', 'drivebridge-rclone.service'])
         self.assertFalse(self.window.auto_switch.get_active())
@@ -145,7 +156,8 @@ class DashboardTests(unittest.TestCase):
         before = MountStatus('active', 'enabled', True)
         self.window.show_mount_status(before)
         with patch('drivebridge.dashboard_command', return_value=subprocess.CompletedProcess([], 1)), \
-             patch('drivebridge.query_mount_status', return_value=before), patch.object(self.window, 'alert') as alert:
+             patch('drivebridge.mount_snapshot', return_value=(None, {LEGACY_TARGET: before})), \
+             patch.object(self.window, 'alert') as alert:
             self.window.auto_switch.set_active(False)
         alert.assert_called_once()
         self.assertTrue(self.window.auto_switch.get_active())
@@ -172,10 +184,10 @@ class DashboardTests(unittest.TestCase):
             clock.return_value += 1
             self.window.show_mount_status(status)
             self.window.show_mount_status(status)
-        recovery.assert_called_once_with(failed_at, self.window.recovery_marker)
+        recovery.assert_called_once_with(failed_at, self.window.recovery_marker_for(LEGACY_TARGET), LEGACY_TARGET)
 
     def test_recovery_budget_only_rearms_after_stable_mount_or_uninstallation(self):
-        marker = self.window.recovery_marker
+        marker = self.window.recovery_marker_for(LEGACY_TARGET)
         marker.parent.mkdir()
         marker.write_text('fixture', encoding='utf-8')
         status = MountStatus('active', 'enabled', True, active_since=100_000_000)
@@ -222,6 +234,53 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual((self.window.config_dir / 'notifications').read_text(encoding='utf-8'), 'on\n')
         self.window.exit_application()
         self.assertTrue(self.window.closed)
+
+    def test_switching_accounts_only_exposes_the_selected_mount(self):
+        self.window.legacy_owner = 'Anterior'
+        self.show_connections('Anterior', 'Otra')
+        other = account_target('Otra')
+        self.window.show_mount_snapshot(('Anterior', {
+            LEGACY_TARGET: MountStatus('active', 'enabled', True),
+            other: MountStatus('inactive', 'not-installed', False),
+        }))
+        self.assertTrue(self.window.open_drive.get_sensitive())
+        self.window.home_remote.set_active(1)
+        self.assertEqual(self.window.remote.get_active_text(), 'Otra')
+        self.assertIn(str(other.cache), self.window.mount_paths.get_text())
+        self.assertFalse(self.window.open_drive.get_sensitive())
+        self.window.show_mount_status(MountStatus('active', 'disabled', True), other)
+        with patch.object(Gtk, 'show_uri_on_window') as open_uri:
+            self.window.open_drive.clicked()
+        self.assertEqual(open_uri.call_args.args[1], other.path.as_uri())
+
+    def test_autostart_and_removal_target_only_selected_account(self):
+        self.show_connections('Primera', 'Segunda')
+        self.window.home_remote.set_active(1)
+        target = account_target('Segunda')
+        self.window.show_mount_status(MountStatus('active', 'enabled', True), target)
+        with patch('drivebridge.dashboard_command', return_value=subprocess.CompletedProcess([], 0)) as command:
+            self.window.auto_switch.set_active(False)
+        command.assert_called_once_with(['systemctl', '--user', 'disable', target.service])
+        self.assertTrue(self.window.startup_preference(account_target('Primera')))
+        self.assertFalse(self.window.startup_preference(target))
+        with patch.object(self.window, 'confirm', return_value=True), patch.object(self.window, 'async_command') as run:
+            self.window.uninstall()
+        self.assertEqual(run.call_args.args[0][-3:], ['--yes', '--account', 'Segunda'])
+
+    def test_failure_in_unselected_account_uses_its_own_recovery_budget(self):
+        self.show_connections('Primera', 'Segunda')
+        target = account_target('Segunda')
+        first_marker = self.window.recovery_marker_for(account_target('Primera'))
+        first_marker.parent.mkdir()
+        first_marker.touch()
+        status = MountStatus('failed', 'enabled', False, 'start-limit-hit', 1, mount_free=True)
+        with patch('drivebridge.time.monotonic', return_value=100), \
+             patch('drivebridge.request_mount_recovery', return_value='queued') as recovery, \
+             patch.object(self.window, 'refresh_status'), patch.object(self.window, 'notify_desktop') as notify:
+            self.window.show_mount_status(status, target)
+        recovery.assert_called_once_with(1, self.window.recovery_marker_for(target), target)
+        self.assertIn('Segunda', notify.call_args.args[1])
+        self.assertEqual(self.window.remote.get_active_text(), 'Primera')
 
 
 class MountRecoveryTests(unittest.TestCase):

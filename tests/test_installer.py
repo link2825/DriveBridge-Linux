@@ -22,23 +22,43 @@ class InstallerTests(unittest.TestCase):
         stubs = {
             'rclone': '''
                 case "$*" in
-                    listremotes) echo Fixture: ;;
-                    'lsf Fixture: --max-depth 1') exit 0 ;;
+                    listremotes) printf '%s\n' Fixture: Cuenta-A: Cuenta-B: ;;
+                    'lsf --max-depth 1 -- Fixture:'|'lsf --max-depth 1 -- Cuenta-A:'|\
+                    'lsf --max-depth 1 -- Cuenta-B:') exit 0 ;;
                     *) exit 98 ;;
                 esac
             ''',
             'mountpoint': '''
-                [[ "$*" == "-q $HOME/GoogleDrive" ]] || exit 98
-                test -f "$HOME/fake-mounted"
+                case "$2" in
+                    "$HOME/GoogleDrive") test -f "$HOME/fake-mounted" ;;
+                    "$HOME/GoogleDrives/"*) test -f "$HOME/fake-${2##*/}" ;;
+                    *) exit 98 ;;
+                esac
             ''',
             'systemctl': '''
                 printf '%s\n' "$*" >> "$TEST_CALLS"
+                unit=${@: -1}
+                remote=${unit#drivebridge-rclone-}
                 case "$*" in
                     '--user is-active --quiet rclone-gdrive.service'|\
-                    '--user is-active --quiet drivebridge-rclone.service') exit 3 ;;
-                    '--user daemon-reload'|'--user disable drivebridge-rclone.service') exit 0 ;;
+                    '--user is-active --quiet drivebridge-rclone.service')
+                        test -f "$HOME/fake-mounted" && exit 0
+                        exit 3 ;;
+                    '--user is-active --quiet drivebridge-rclone-'*)
+                        test -f "$HOME/fake-${remote%.service}" && exit 0
+                        exit 3 ;;
+                    '--user show --property=ExecStart --value drivebridge-rclone.service')
+                        if [[ -n ${TEST_LEGACY_REMOTE:-} ]]; then
+                            printf 'argv[]=/usr/bin/rclone mount %s: /home/fixture/GoogleDrive\n' "$TEST_LEGACY_REMOTE"
+                        fi ;;
+                    '--user show --property=ExecStart --value rclone-gdrive.service') exit 0 ;;
+                    '--user daemon-reload'|'--user disable drivebridge-rclone'*) exit 0 ;;
                     '--user enable --now drivebridge-rclone.service'|\
                     '--user start drivebridge-rclone.service') touch "$HOME/fake-mounted" ;;
+                    '--user enable --now drivebridge-rclone-'*|'--user start drivebridge-rclone-'*)
+                        touch "$HOME/fake-${remote%.service}" ;;
+                    '--user disable --now drivebridge-rclone-'*)
+                        rm -f -- "$HOME/fake-${remote%.service}" ;;
                     *) exit 98 ;;
                 esac
             ''',
@@ -50,8 +70,8 @@ class InstallerTests(unittest.TestCase):
         self.environment = {'HOME': str(self.home), 'PATH': f'{mocks}:/usr/bin:/bin',
                             'TEST_CALLS': str(self.calls)}
 
-    def install(self, *arguments):
-        return subprocess.run(['/bin/bash', str(INSTALLER), 'Fixture', 'writes', '2G', *arguments],
+    def install(self, *arguments, remote='Fixture'):
+        return subprocess.run(['/bin/bash', str(INSTALLER), remote, 'writes', '2G', *arguments],
                               env=self.environment, capture_output=True, text=True, timeout=10)
 
     def test_default_preserves_automatic_mount_and_start_limits(self):
@@ -79,7 +99,7 @@ class InstallerTests(unittest.TestCase):
         (self.home / 'fake-mounted').touch()
         result = self.install('off')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('ya está montado', result.stdout)
+        self.assertIn('ya está montada', result.stdout)
         self.assertFalse(self.calls.exists())
         self.assertEqual(self.unit.read_text(encoding='utf-8'), 'existing fixture service\n')
 
@@ -89,3 +109,34 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('Parámetros inválidos', result.stdout)
         self.assertFalse(self.calls.exists())
         self.assertFalse(self.unit.exists())
+
+    def test_two_accounts_mount_independently_with_distinct_caches_and_startup(self):
+        self.assertEqual(self.install().returncode, 0)
+        legacy_content = self.unit.read_text(encoding='utf-8')
+        for remote, mode in (('Cuenta-A', 'on'), ('Cuenta-B', 'off')):
+            installed = self.install(mode, 'account', remote=remote)
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            unit = self.unit.with_name(f'drivebridge-rclone-{remote}.service').read_text(encoding='utf-8')
+            self.assertIn(f'{remote}: "%h/GoogleDrives/{remote}"', unit)
+            self.assertIn(f'"--cache-dir=%h/.cache/gdrivebridge/{remote}"', unit)
+            self.assertTrue((self.home / f'fake-{remote}').exists())
+        self.assertEqual(self.unit.read_text(encoding='utf-8'), legacy_content)
+        calls = self.calls.read_text(encoding='utf-8').splitlines()
+        self.assertIn('--user enable --now drivebridge-rclone-Cuenta-A.service', calls)
+        self.assertIn('--user start drivebridge-rclone-Cuenta-B.service', calls)
+        self.assertNotIn('--user enable --now drivebridge-rclone-Cuenta-B.service', calls)
+        result = subprocess.run(['/bin/bash', str(INSTALLER.with_name('uninstall.sh')),
+                                 '--yes', '--account', 'Cuenta-A'], env=self.environment,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.home / 'fake-Cuenta-A').exists())
+        self.assertTrue((self.home / 'fake-Cuenta-B').exists())
+        self.assertTrue((self.home / 'fake-mounted').exists())
+        self.assertTrue((self.home / '.cache/gdrivebridge/Cuenta-A').is_dir())
+
+    def test_does_not_duplicate_a_remote_already_configured_in_the_legacy_unit(self):
+        self.environment['TEST_LEGACY_REMOTE'] = 'Cuenta-A'
+        result = self.install('on', 'account', remote='Cuenta-A')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('montaje legado', result.stdout)
+        self.assertFalse((self.home / 'GoogleDrives').exists())

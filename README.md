@@ -15,8 +15,14 @@ python3 drivebridge.py
 1. Pulsa **Configurar Google** para ejecutar `rclone config` en una terminal.
 2. Crea un remoto de tipo `drive`. Para evitar límites de la aplicación compartida, crea tus propias credenciales OAuth de tipo **Desktop** en Google Cloud y habilita Google Drive API.
 3. Agrega tu cuenta a **usuarios de prueba** si el proyecto OAuth está en modo Prueba. En ese modo pueden existir restricciones de autorización y caducidad de tokens; consulta la documentación de Google.
-4. Autoriza el navegador, elige el remoto y pulsa **Instalar montaje**.
-5. Comprueba el servicio y abre `~/GoogleDrive` desde Nautilus.
+4. Autoriza el navegador, elige la conexión en **Montaje** y pulsa **Instalar y montar Google Drive**.
+5. Usa **Abrir Google Drive** o abre `~/GoogleDrives/<conexión>` desde Nautilus.
+
+## Varias conexiones
+
+Crea un remoto de rclone con un nombre distinto para cada cuenta. GdriveBridge monta cada nueva conexión en `~/GoogleDrives/<conexión>`, con caché en `~/.cache/gdrivebridge/<conexión>` y una unidad systemd de usuario propia. Desde **Inicio** o **Montaje** puedes seleccionar la cuenta cuya cuota, estado y arranque quieres consultar o configurar.
+
+Las conexiones pueden permanecer montadas simultáneamente. Desactivar una deja las otras en funcionamiento y conserva las credenciales y la caché de la conexión desactivada. Las instalaciones existentes en `~/GoogleDrive` conservan su unidad y su caché. La app identifica el remoto legado y usa `~/GoogleDrives/` para las demás conexiones.
 
 ## Panel de Inicio
 
@@ -29,7 +35,7 @@ python3 drivebridge.py
 
 `--vfs-cache-mode=full --vfs-cache-max-size=10G --vfs-cache-max-age=24h --vfs-write-back=10s --buffer-size=32M --dir-cache-time=24h --poll-interval=1m`
 
-El servicio systemd usa `Type=notify` y `Restart=on-failure`. Se inicia con la sesión del usuario si la conexión automática está activada. El directorio `~/GoogleDrive` es un punto de montaje, **no una copia local independiente**. Los cambios pueden estar pendientes de subir: no cierres sesión ni desmontes mientras haya escrituras pendientes.
+Cada servicio systemd usa `Type=notify` y `Restart=on-failure`. Se inicia con la sesión del usuario si la conexión automática está activada para esa cuenta. Los archivos abiertos desde el punto de montaje se guardan en Drive a través de la caché VFS. Antes de cerrar sesión o desmontar, espera a que finalicen las escrituras pendientes.
 
 ## Seguridad
 

@@ -27,6 +27,7 @@ SERVICE = 'drivebridge-rclone.service'
 APP_NAME = 'GdriveBridge Linux'
 APP_ID = 'io.github.link2825.GdriveBridgeLinux'
 MOUNT_DIR = Path.home() / 'GoogleDrive'
+ACCOUNT_NAME = re.compile(r'[A-Za-z0-9_-]{1,200}')
 THEMES = {'system': 'Automático', 'light': 'Claro', 'dark': 'Oscuro'}
 SYSTEMCTL = ['systemctl', '--user']
 QUOTA_INTERVAL = 120
@@ -99,6 +100,42 @@ def dashboard_command(argv, timeout=8):
 
 
 @dataclass(frozen=True)
+class MountTarget:
+    service: str
+    path: Path
+    cache: Path
+    remote: str | None = None
+
+    @property
+    def profile(self):
+        return 'account' if self.remote else 'legacy'
+
+
+LEGACY_TARGET = MountTarget(SERVICE, MOUNT_DIR, Path.home() / '.cache/rclone-vfs')
+
+
+def account_target(remote):
+    return MountTarget(f'drivebridge-rclone-{remote}.service',
+                       Path.home() / 'GoogleDrives' / remote,
+                       Path.home() / '.cache/gdrivebridge' / remote, remote)
+
+
+def legacy_remote():
+    result = dashboard_command([*SYSTEMCTL, 'show', SERVICE, '--property=ExecStart', '--value'])
+    if result and result.returncode == 0:
+        match = re.search(r'\smount ([A-Za-z0-9_-]{1,200}):\s', result.stdout)
+        if match:
+            return match.group(1)
+    return None
+
+
+def mount_snapshot(remotes):
+    owner = legacy_remote()
+    targets = [LEGACY_TARGET, *(account_target(remote) for remote in remotes if remote != owner)]
+    return owner, {target: query_mount_status(target) for target in targets}
+
+
+@dataclass(frozen=True)
 class MountStatus:
     service: str
     startup: str
@@ -114,10 +151,10 @@ class MountStatus:
         return self.service == 'failed' and (self.result == 'start-limit-hit' or self.journal_limit)
 
 
-def journal_reached_start_limit(failed_at):
+def journal_reached_start_limit(failed_at, service=SERVICE):
     if not failed_at:
         return False
-    entry = dashboard_command(['journalctl', '--user', '--boot', '--unit', SERVICE,
+    entry = dashboard_command(['journalctl', '--user', '--boot', '--unit', service,
                                '--no-pager', '--output=json', '--lines=1',
                                '--grep=Start request repeated too quickly[.]$'])
     if not entry or entry.returncode or not entry.stdout.strip():
@@ -133,8 +170,8 @@ def journal_reached_start_limit(failed_at):
             and abs(failed_at - emitted_at) <= 2_000_000)
 
 
-def query_mount_status():
-    status = dashboard_command([*SYSTEMCTL, 'show', SERVICE,
+def query_mount_status(target=LEGACY_TARGET):
+    status = dashboard_command([*SYSTEMCTL, 'show', target.service,
                                 '--property=LoadState,ActiveState,UnitFileState,Result,'
                                 'InactiveEnterTimestampMonotonic,ActiveEnterTimestampMonotonic,'
                                 'StartLimitBurst,NRestarts'])
@@ -142,7 +179,7 @@ def query_mount_status():
                       if '=' in line) if status else {}
     startup = ('not-installed' if properties.get('LoadState') == 'not-found'
                else properties.get('UnitFileState') or 'unknown')
-    mount = dashboard_command(['findmnt', '-rn', '-M', str(MOUNT_DIR), '-o', 'FSTYPE'])
+    mount = dashboard_command(['findmnt', '-rn', '-M', str(target.path), '-o', 'FSTYPE'])
     mounted = None
     mount_free = False
     if mount and mount.returncode in (0, 1) and not mount.stderr.strip():
@@ -157,12 +194,12 @@ def query_mount_status():
     burst, restarts = (properties.get(name, '') for name in ('StartLimitBurst', 'NRestarts'))
     retry_limit = burst.isdecimal() and restarts.isdecimal() and 0 < int(burst) <= int(restarts)
     journal_limit = (state == 'failed' and result != 'start-limit-hit' and retry_limit
-                     and journal_reached_start_limit(failed_at))
+                     and journal_reached_start_limit(failed_at, target.service))
     return MountStatus(state, startup, mounted, result, failed_at, active_since, mount_free, journal_limit)
 
 
-def request_mount_recovery(failed_at, marker):
-    status = query_mount_status()
+def request_mount_recovery(failed_at, marker, target=LEGACY_TARGET):
+    status = query_mount_status(target)
     if not status.limit_hit or status.failed_at != failed_at or not status.mount_free:
         return 'changed'
     try:
@@ -174,11 +211,20 @@ def request_mount_recovery(failed_at, marker):
         return 'already-attempted'
     except OSError:
         return 'state-error'
-    reset = dashboard_command([*SYSTEMCTL, 'reset-failed', SERVICE])
+    reset = dashboard_command([*SYSTEMCTL, 'reset-failed', target.service])
     if not reset or reset.returncode:
         return 'start-error'
-    start = dashboard_command([*SYSTEMCTL, 'start', '--no-block', SERVICE])
+    start = dashboard_command([*SYSTEMCTL, 'start', '--no-block', target.service])
     return 'queued' if start and not start.returncode else 'start-error'
+
+
+@dataclass
+class MountHistory:
+    mounted: bool | None = None
+    failed: bool = False
+    limited: bool = False
+    had_mount: bool = False
+    attempted_failure: int = 0
 
 
 @dataclass(frozen=True)
@@ -229,19 +275,19 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.notifications = self.read_preference('notifications', 'off') == 'on'
         self.auto_preference = self.read_preference('autostart', 'on') != 'off'
         self.mount_status = None
+        self.mount_statuses = {}
+        self.mount_histories = {}
+        self.legacy_owner = None
+        self.remote_names = []
         self.startup_busy = False
-        self.mount_action_busy = False
-        self.recovery_busy = False
-        self.recovery_checked = 0
-        self.recovery_marker = Path(GLib.get_user_runtime_dir()) / 'gdrivebridge' / 'mount-recovery'
+        self.mount_actions = set()
+        self.recoveries = set()
+        self.recovery_dir = Path(GLib.get_user_runtime_dir()) / 'gdrivebridge'
         self.status_busy = False
+        self.status_refresh_pending = False
         self.log_next_status = False
         self.monitor_source = 0
         self.closed = False
-        self.previous_mount = None
-        self.previous_failure = False
-        self.previous_limit = False
-        self.had_mount = False
         self.quota_request = 0
         self.remotes_request = 0
         self.quota_pending = False
@@ -368,7 +414,13 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.home_status.get_style_context().add_class('drivebridge-state')
         identity.pack_start(self.home_status, False, False, 0)
         content.pack_start(identity, False, False, 0)
-        self.home_account = self.note(content, 'Conexión seleccionada: ninguna')
+        account_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        account_row.pack_start(Gtk.Label(label='Cuenta', xalign=0), False, False, 0)
+        self.home_remote = Gtk.ComboBoxText()
+        self.home_remote.get_accessible().set_name('Cuenta de Google Drive')
+        self.home_remote_handler = self.home_remote.connect('changed', self.select_home_remote)
+        account_row.pack_start(self.home_remote, True, True, 0)
+        content.pack_start(account_row, False, False, 0)
         capacity = self.note(content, '')
         capacity.set_markup('<b>Almacenamiento</b>')
         self.quota_bar = Gtk.ProgressBar(no_show_all=True)
@@ -394,7 +446,7 @@ class DriveBridge(Gtk.ApplicationWindow):
         actions.add(diagnosis)
 
         preferences = self.dashboard_card(page)
-        self.auto_switch = self.preference_switch(preferences, 'Conexión automática', False)
+        self.auto_switch = self.preference_switch(preferences, 'Conexión automática de esta cuenta', False)
         self.auto_switch.set_sensitive(False)
         self.auto_handler = self.auto_switch.connect('notify::active', self.toggle_startup)
         self.auto_hint = self.note(preferences, 'Consultando el arranque del servicio…')
@@ -423,8 +475,11 @@ class DriveBridge(Gtk.ApplicationWindow):
         return switch
 
     def open_mount(self, *_):
+        target = self.selected_target()
+        if not self.mount_status or self.mount_status.mounted is not True:
+            return
         try:
-            Gtk.show_uri_on_window(self, MOUNT_DIR.as_uri(), Gtk.get_current_event_time())
+            Gtk.show_uri_on_window(self, target.path.as_uri(), Gtk.get_current_event_time())
         except GLib.Error as error:
             self.alert('No se pudo abrir el montaje: ' + error.message)
 
@@ -442,7 +497,7 @@ class DriveBridge(Gtk.ApplicationWindow):
 
     def build_connect(self):
         p = self.section('accounts', 'Cuentas')
-        self.note(p, 'Crea una conexión con credenciales OAuth de escritorio propias.')
+        self.note(p, 'Usa un nombre de conexión diferente para autorizar cada cuenta de Google Drive.')
         self.shared_drive = Gtk.CheckButton(label='Usar unidad compartida de Google Workspace (Shared Drive)')
         p.pack_start(self.shared_drive, False, False, 0)
         self.note(p, 'Sigue los pasos en orden: crea un proyecto, habilita Drive API, configura consentimiento OAuth y genera las credenciales de escritorio.')
@@ -494,9 +549,6 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.scope_mode.append('drive.readonly', 'Solo lectura')
         self.scope_mode.set_active_id('drive')
         inner.pack_start(self.scope_mode, False, False, 0)
-        self.note(inner, 'Ubicación de montaje')
-        self.mount_dir = self.field(inner, 'Carpeta de montaje (dentro de tu usuario)', '~/GoogleDrive')
-        self.mount_dir.set_text('~/GoogleDrive')
         self.note(inner, 'Caché VFS')
         self.cache_mode = Gtk.ComboBoxText()
         self.cache_mode.append('full', 'Completa: compatible con editores como ONLYOFFICE')
@@ -521,17 +573,19 @@ class DriveBridge(Gtk.ApplicationWindow):
 
     def build_mount(self):
         p = self.section('mount', 'Montaje')
-        self.note(p, 'Selecciona la conexión autorizada y monta Google Drive en ~/GoogleDrive.')
+        self.note(p, 'Selecciona la conexión que quieres montar, consultar o desactivar.')
         self.remote = Gtk.ComboBoxText()
         self.remote.get_accessible().set_name('Conexión de Google Drive')
         self.remote_handler = self.remote.connect('changed', self.update_selected_remote)
         p.pack_start(self.remote, False, False, 0)
+        self.mount_paths = self.note(p, '')
         self.button(p, 'Actualizar conexiones', lambda *_: self.refresh_remotes())
         self.button(p, 'Comprobar acceso a Google Drive', self.check_remote)
         self.button(p, 'Instalar y montar Google Drive', self.install)
         self.button(p, 'Consultar estado', lambda *_: self.refresh_status(log_status=True))
         self.status = self.note(p, 'Estado: pendiente')
-        self.button(p, 'Desactivar montaje', self.uninstall)
+        self.remove_mount_button = self.button(p, 'Desactivar montaje', self.uninstall)
+        self.remove_mount_button.set_sensitive(False)
         self.note(p, 'Antes de desactivar: cierra documentos y espera a que finalicen las subidas pendientes de la caché.')
 
     def build_logs(self):
@@ -615,8 +669,10 @@ class DriveBridge(Gtk.ApplicationWindow):
 
     def update_selected_remote(self, combo):
         remote = combo.get_active_text()
-        self.home_account.set_text('Conexión seleccionada: ' + (remote or 'ninguna'))
+        with self.home_remote.handler_block(self.home_remote_handler):
+            self.home_remote.set_active(combo.get_active())
         self.reconnect_drive.set_sensitive(bool(remote))
+        self.render_mount_status()
         self.last_quota_check = 0
         self.remote_reachable = None
         self.remote_failures = 0
@@ -627,6 +683,22 @@ class DriveBridge(Gtk.ApplicationWindow):
             self.refresh_quota(force=True)
         else:
             self.quota_text.set_text('Selecciona una conexión para consultar el almacenamiento.')
+
+    def select_home_remote(self, combo):
+        self.remote.set_active(combo.get_active())
+
+    def selected_target(self):
+        remote = self.remote.get_active_text()
+        if remote and remote != self.legacy_owner and ACCOUNT_NAME.fullmatch(remote):
+            return account_target(remote)
+        return LEGACY_TARGET
+
+    def target_label(self, target):
+        return target.remote or self.legacy_owner or 'Montaje legado'
+
+    def recovery_marker_for(self, target):
+        name = f'mount-recovery-{target.remote}' if target.remote else 'mount-recovery'
+        return self.recovery_dir / name
 
     def run_dashboard_task(self, task, callback):
         def deliver(result):
@@ -801,16 +873,20 @@ class DriveBridge(Gtk.ApplicationWindow):
         if not result or result.returncode:
             self.log('No se pudieron consultar las conexiones configuradas en rclone.')
             return
-        names = [line[:-1] for line in result.stdout.splitlines() if line.endswith(':')]
+        names = list(dict.fromkeys(line[:-1] for line in result.stdout.splitlines()
+                                   if line.endswith(':') and ACCOUNT_NAME.fullmatch(line[:-1])))
+        self.remote_names = names
         selected = self.remote.get_active_text()
-        with self.remote.handler_block(self.remote_handler):
-            self.remote.remove_all()
-            for name in names:
-                self.remote.append_text(name)
-            if names:
-                self.remote.set_active(names.index(selected) if selected in names else 0)
+        with self.remote.handler_block(self.remote_handler), self.home_remote.handler_block(self.home_remote_handler):
+            for combo in (self.remote, self.home_remote):
+                combo.remove_all()
+                for name in names:
+                    combo.append_text(name)
+                if names:
+                    combo.set_active(names.index(selected) if selected in names else 0)
         if selected != self.remote.get_active_text():
             self.update_selected_remote(self.remote)
+        self.refresh_status()
         self.log('Conexiones disponibles: ' + (', '.join(names) if names else 'ninguna'))
 
     def create_connection(self, *_):
@@ -1090,36 +1166,36 @@ class DriveBridge(Gtk.ApplicationWindow):
             self.alert('Selecciona una conexión.')
             return
         self.log('Comprobando conexión a ' + remote + ':')
-        self.async_command(['rclone', 'lsf', remote + ':', '--max-depth', '1'], timeout=60)
+        self.async_command(['rclone', 'lsf', '--max-depth', '1', '--', remote + ':'], timeout=60)
 
     def install(self, *_):
         remote = self.remote.get_active_text()
-        if not remote:
-            self.alert('Selecciona una conexión.')
+        if not remote or not ACCOUNT_NAME.fullmatch(remote):
+            self.alert('Selecciona una conexión con un nombre de letras, números, _ o -.')
             return
-        mount = self.mount_dir.get_text().strip()
+        target = self.selected_target()
+        if target in self.mount_actions or target in self.recoveries:
+            return
         cache = self.cache_size.get_text().strip().upper()
         mode = self.cache_mode.get_active_id() or 'full'
-        if mount != '~/GoogleDrive':
-            self.alert('Por seguridad, esta beta solo admite ~/GoogleDrive. La selección de otras carpetas quedará disponible tras validar la integración.')
-            return
         if not re.fullmatch(r'[1-9][0-9]*[KMGTP]', cache):
             self.alert('Tamaño de caché inválido. Ejemplo: 10G.')
             return
-        auto = self.auto_preference
-        if self.mount_status and self.mount_status.startup in ('enabled', 'disabled'):
-            auto = self.mount_status.startup == 'enabled'
-        if self.confirm('Instalar montaje', 'Montará ' + remote + ': en ~/GoogleDrive con caché VFS '
-                        + mode + ' (' + cache + ').'):
-            self.mount_action_busy = True
+        auto = self.startup_preference(target)
+        status = self.mount_statuses.get(target)
+        if status and status.startup in ('enabled', 'disabled'):
+            auto = status.startup == 'enabled'
+        if self.confirm('Instalar montaje', f'Montará {remote} en {target.path} con caché VFS {mode} ({cache}).'):
+            self.mount_actions.add(target)
             self.async_command(['bash', str(ROOT / 'scripts/install.sh'), remote, mode, cache,
-                                'on' if auto else 'off'], self._installed, timeout=90)
+                                'on' if auto else 'off', target.profile],
+                               lambda ok: self._installed(target, ok), timeout=90)
 
-    def _installed(self, ok):
-        self.mount_action_busy = False
+    def _installed(self, target, ok):
+        self.mount_actions.discard(target)
         self.refresh_status(log_status=True)
         if ok:
-            self.log('Operación de montaje completada.')
+            self.log(f'{self.target_label(target)} · Operación de montaje completada.')
         return False
 
     def refresh_status(self, log_status=False):
@@ -1127,101 +1203,156 @@ class DriveBridge(Gtk.ApplicationWindow):
             return
         self.log_next_status = log_status or self.log_next_status
         if self.status_busy or self.startup_busy:
+            self.status_refresh_pending = True
             return
         self.status_busy = True
+        self.status_refresh_pending = False
         self.auto_switch.set_sensitive(False)
-        self.run_dashboard_task(query_mount_status, self.show_mount_status)
+        remotes = set(self.remote_names)
+        selected = self.remote.get_active_text()
+        if selected:
+            remotes.add(selected)
+        names = sorted(name for name in remotes if ACCOUNT_NAME.fullmatch(name))
+        self.run_dashboard_task(lambda: mount_snapshot(names), self.show_mount_snapshot)
 
-    def show_mount_status(self, status):
-        changed = status != self.mount_status
-        self.mount_status = status
+    def show_mount_snapshot(self, snapshot):
+        owner, statuses = snapshot
+        self.legacy_owner = owner
+        for target, status in statuses.items():
+            self.show_mount_status(status, target)
+        self.mount_statuses = statuses
         self.status_busy = False
+        self.render_mount_status()
+        if self.status_refresh_pending:
+            self.refresh_status()
+
+    def show_mount_status(self, status, target=LEGACY_TARGET):
+        changed = status != self.mount_statuses.get(target)
+        self.mount_statuses[target] = status
+        if changed or (self.log_next_status and target == self.selected_target()):
+            self.log(f'{self.target_label(target)} · {self.mount_status_text(status)}')
+        if target == self.selected_target():
+            self.log_next_status = False
+            self.render_mount_status()
+        self.report_mount_change(status, target)
+        self.check_mount_recovery(status, target)
+
+    @staticmethod
+    def mount_caption(status):
+        if status is None:
+            return 'Estado desconocido'
         caption = {True: 'Montado', False: 'Sin montaje', None: 'Estado desconocido'}[status.mounted]
         if status.limit_hit:
             caption = 'Límite de arranques'
         elif status.service == 'failed' and not status.mounted:
             caption = 'Error de montaje'
-        label = f'Servicio: {status.service} · Montaje: {caption.lower()}'
+        return caption
+
+    def mount_status_text(self, status):
+        if status is None:
+            return 'Consultando estado del montaje…'
+        label = f'Servicio: {status.service} · Montaje: {self.mount_caption(status).lower()}'
         if status.result and status.result != 'success':
             label += f' · Resultado: {status.result}'
-        self.status.set_text(label)
-        self.home_status.set_text(caption)
+        return label
+
+    def render_mount_status(self):
+        target = self.selected_target()
+        status = self.mount_statuses.get(target)
+        self.mount_status = status
+        self.status.set_text(self.mount_status_text(status))
+        self.mount_paths.set_text(f'Montaje: {target.path}\nCaché: {target.cache}')
+        self.home_status.set_text(self.mount_caption(status))
         context = self.home_status.get_style_context()
         context.remove_class('drivebridge-ready')
         context.remove_class('drivebridge-warning')
-        if status.mounted:
+        mounted = status is not None and status.mounted is True
+        if mounted:
             context.add_class('drivebridge-ready')
-        elif status.service == 'failed':
+        elif status and status.service == 'failed':
             context.add_class('drivebridge-warning')
-        self.open_drive.set_sensitive(status.mounted is True)
-        if changed or self.log_next_status:
-            self.log(label)
-        self.log_next_status = False
+        self.open_drive.set_sensitive(mounted)
+        self.remove_mount_button.set_sensitive(
+            bool(status and status.startup not in ('not-installed', 'unknown') and target not in self.mount_actions))
         self.update_startup_control()
-        self.report_mount_change(status)
-        self.check_mount_recovery(status)
 
-    def report_mount_change(self, status):
-        if status.limit_hit and not self.previous_limit:
-            body = 'Systemd agotó el límite de arranques del montaje.'
-            if self.recovery_marker.exists():
+    def report_mount_change(self, status, target):
+        history = self.mount_histories.setdefault(target, MountHistory())
+        label = self.target_label(target)
+        if status.limit_hit and not history.limited:
+            body = f'{label}: systemd agotó el límite de arranques del montaje.'
+            if self.recovery_marker_for(target).exists():
                 body += ' Ya se usó el intento de recuperación. Consulta Actividad.'
             elif status.failed_at and status.mount_free:
                 body += ' La app esperará al menos un minuto antes de intentar recuperarlo una vez.'
             self.notify_desktop('Límite de arranques alcanzado', body, urgent=True)
-        elif status.service == 'failed' and not self.previous_failure:
-            self.notify_desktop('Error de montaje', 'El servicio de montaje falló. Consulta Actividad.', urgent=True)
-        elif status.mounted is False and self.previous_mount is True:
-            self.notify_desktop('Montaje desconectado', 'Google Drive ya no está montado.')
-        elif status.mounted is True and self.previous_mount is False and self.had_mount:
-            self.notify_desktop('Montaje recuperado', 'Google Drive vuelve a estar disponible en el escritorio.')
+        elif status.service == 'failed' and not history.failed:
+            self.notify_desktop('Error de montaje', f'{label}: falló el servicio de montaje. Consulta Actividad.',
+                                urgent=True)
+        elif status.mounted is False and history.mounted is True:
+            self.notify_desktop('Montaje desconectado', f'{label} ya no está montado.')
+        elif status.mounted is True and history.mounted is False and history.had_mount:
+            self.notify_desktop('Montaje recuperado', f'{label} vuelve a estar disponible en el escritorio.')
         if status.mounted is True:
-            self.had_mount = True
+            history.had_mount = True
         if status.mounted is not None:
-            self.previous_mount = status.mounted
+            history.mounted = status.mounted
         if status.service != 'desconocido':
-            self.previous_failure = status.service == 'failed'
-            self.previous_limit = status.limit_hit
+            history.failed = status.service == 'failed'
+            history.limited = status.limit_hit
 
-    def check_mount_recovery(self, status):
-        if self.recovery_busy or self.mount_action_busy:
+    def check_mount_recovery(self, status, target):
+        if target in self.recoveries or target in self.mount_actions:
             return
+        history = self.mount_histories[target]
+        marker = self.recovery_marker_for(target)
         now = time.monotonic()
         stable = (status.service == 'active' and status.mounted is True and status.active_since
                   and now - status.active_since / 1_000_000 >= RECOVERY_STABLE)
         if stable or status.startup == 'not-installed':
-            if self.recovery_marker.exists():
+            if marker.exists():
                 try:
-                    self.recovery_marker.unlink(missing_ok=True)
+                    marker.unlink(missing_ok=True)
                 except OSError:
                     return
-            self.recovery_checked = 0
+            history.attempted_failure = 0
             return
         if (not status.limit_hit or not status.mount_free or not status.failed_at
-                or status.failed_at == self.recovery_checked
+                or status.failed_at == history.attempted_failure
                 or now - status.failed_at / 1_000_000 < RECOVERY_DELAY
-                or self.recovery_marker.exists()):
+                or marker.exists()):
             return
-        self.recovery_checked = status.failed_at
-        self.recovery_busy = True
-        self.run_dashboard_task(lambda: request_mount_recovery(status.failed_at, self.recovery_marker),
-                                self.mount_recovery_finished)
+        history.attempted_failure = status.failed_at
+        self.recoveries.add(target)
+        self.run_dashboard_task(lambda: request_mount_recovery(status.failed_at, marker, target),
+                                lambda result: self.mount_recovery_finished(target, result))
 
-    def mount_recovery_finished(self, result):
-        self.recovery_busy = False
+    def mount_recovery_finished(self, target, result):
+        self.recoveries.discard(target)
+        label = self.target_label(target)
         if result == 'queued':
-            self.log('Se solicitó un único arranque de recuperación del montaje.')
+            self.log(f'{label} · Se solicitó un único arranque de recuperación del montaje.')
         elif result in ('state-error', 'start-error'):
             message = ('No se pudo reservar el intento de recuperación.'
                        if result == 'state-error' else 'Systemd no pudo iniciar la recuperación del montaje.')
-            self.log(message)
-            self.notify_desktop('Recuperación interrumpida', message, urgent=True)
+            self.log(f'{label} · {message}')
+            self.notify_desktop('Recuperación interrumpida', f'{label}: {message}', urgent=True)
         self.refresh_status()
 
+    def startup_preference(self, target):
+        if not target.remote:
+            return self.auto_preference
+        return self.read_preference(f'autostart-{target.remote}', 'on' if self.auto_preference else 'off') != 'off'
+
+    def save_startup_preference(self, target, enabled):
+        name = f'autostart-{target.remote}' if target.remote else 'autostart'
+        if self.write_preference(name, 'on' if enabled else 'off') and not target.remote:
+            self.auto_preference = enabled
+
     def update_startup_control(self):
-        startup = self.mount_status.startup
+        startup = self.mount_status.startup if self.mount_status else 'unknown'
         if startup == 'not-installed':
-            enabled = self.auto_preference
+            enabled = self.startup_preference(self.selected_target())
             hint = 'Esta preferencia se aplicará al instalar el montaje.'
         elif startup in ('enabled', 'disabled'):
             enabled = startup == 'enabled'
@@ -1231,39 +1362,46 @@ class DriveBridge(Gtk.ApplicationWindow):
             hint = 'El estado de arranque del servicio no se puede modificar desde aquí.'
         with self.auto_switch.handler_block(self.auto_handler):
             self.auto_switch.set_active(enabled)
-        self.auto_switch.set_sensitive(startup in ('enabled', 'disabled', 'not-installed'))
+        self.auto_switch.set_sensitive(not (self.status_busy or self.startup_busy)
+                                       and startup in ('enabled', 'disabled', 'not-installed'))
         self.auto_hint.set_text(hint)
 
     def toggle_startup(self, switch, _property):
         if self.mount_status is None or self.startup_busy or self.status_busy:
             return
+        target = self.selected_target()
         startup = self.mount_status.startup
         enabled = switch.get_active()
         if startup == 'not-installed':
-            if self.write_preference('autostart', 'on' if enabled else 'off'):
-                self.auto_preference = enabled
+            self.save_startup_preference(target, enabled)
             self.update_startup_control()
         elif startup in ('enabled', 'disabled') and enabled != (startup == 'enabled'):
             self.startup_busy = True
             switch.set_sensitive(False)
             self.auto_hint.set_text('Guardando la conexión automática…')
             action = 'enable' if enabled else 'disable'
-            self.run_dashboard_task(lambda: dashboard_command([*SYSTEMCTL, action, SERVICE]),
-                                    lambda result: self.startup_changed(enabled, result))
+            self.run_dashboard_task(lambda: dashboard_command([*SYSTEMCTL, action, target.service]),
+                                    lambda result: self.startup_changed(target, enabled, result))
 
-    def startup_changed(self, enabled, result):
+    def startup_changed(self, target, enabled, result):
         self.startup_busy = False
         if result and result.returncode == 0:
-            if self.write_preference('autostart', 'on' if enabled else 'off'):
-                self.auto_preference = enabled
+            self.save_startup_preference(target, enabled)
         else:
             self.alert('No se pudo cambiar el arranque del servicio. Se consultará su estado actual.')
         self.refresh_status(log_status=True)
 
     def uninstall(self, *_):
-        if self.confirm('Desactivar montaje', 'Cierra ONLYOFFICE y asegúrate de que todas las escrituras pendientes se han subido.'):
-            self.mount_action_busy = True
-            self.async_command(['bash', str(ROOT / 'scripts/uninstall.sh'), '--yes'], self._installed)
+        target = self.selected_target()
+        if target in self.mount_actions or target in self.recoveries or not self.remove_mount_button.get_sensitive():
+            return
+        if self.confirm(f'Desactivar {self.target_label(target)}',
+                        'Cierra los documentos y comprueba que finalizaron las subidas de esta conexión.'):
+            self.mount_actions.add(target)
+            args = ['bash', str(ROOT / 'scripts/uninstall.sh'), '--yes']
+            if target.remote:
+                args.extend(['--account', target.remote])
+            self.async_command(args, lambda ok: self._installed(target, ok))
 
     def close_window(self, *_):
         if self.notifications and not self.busy:
