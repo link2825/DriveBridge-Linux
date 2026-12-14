@@ -1,12 +1,11 @@
 # Problemas conocidos
 
-## Posible expiración OAuth a los siete días
+## Posible expiración OAuth a los 7 días
 
-**Pendiente de reproducir y resolver.** En modo de consentimiento OAuth Prueba, el refresh token para permisos de Drive puede expirar a los siete días. Investigar el paso a Producción, requisitos de verificación, detección de expiración y reautorización segura.
+**Pendiente de reproducir.** En modo Prueba con scopes de Drive, Google puede invalidar el refresh token a los siete días. Investigar publicación en Producción, requisitos de verificación y flujo de reautorización seguro. Se solicitan contribuciones. Nunca adjuntar tokens ni secretos a issues.
 
-## Validación pendiente
+## Pendientes de validación
 
-- Prueba de instalación limpia en Ubuntu 26.04.
-- Montaje automático tras reinicio.
-- Lectura, edición, Guardar y Guardar como en ONLYOFFICE.
-- Escrituras pendientes en caché antes de desmontar.
+- Probar la interfaz GTK3 en instalaciones limpias.
+- Verificar escrituras pendientes antes de desmontar.
+- Probar la continuidad después de reiniciar y después de siete días.

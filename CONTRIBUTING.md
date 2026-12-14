@@ -1,3 +1,3 @@
-# Contribuciones
+# Contribuir
 
-Se aceptan mejoras a la interfaz, pruebas en distribuciones Linux y documentación. Prioridad: investigar la posible caducidad OAuth de siete días y la reautorización segura. No adjuntar secretos ni información personal en issues.
+Se aceptan mejoras a la GUI, pruebas y soluciones al problema de caducidad OAuth. Abrir issues o pull requests sin información personal ni credenciales. Documentar distribución, versión de rclone y pasos para reproducir.

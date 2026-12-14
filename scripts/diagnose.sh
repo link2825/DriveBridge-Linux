@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
 set -u
-echo '== Versiones =='
 rclone version | head -n 2
-echo '== Servicio =='
-systemctl --user is-enabled drivebridge-rclone.service || true
-systemctl --user is-active drivebridge-rclone.service || true
-echo '== Montaje =='
-findmnt -T "$HOME/GoogleDrive" || true
-echo '== Errores recientes (revisar antes de compartir) =='
-journalctl --user -u drivebridge-rclone.service -p err -n 10 --no-pager || true
+systemctl --user status drivebridge-rclone.service --no-pager || true
+findmnt --mountpoint "$HOME/GoogleDrive" || true
+journalctl --user -u drivebridge-rclone.service -n 30 --no-pager || true
+echo 'Revisa los registros antes de compartirlos: pueden contener nombres y rutas personales.'

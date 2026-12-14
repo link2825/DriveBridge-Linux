@@ -1,35 +1,103 @@
 # DriveBridge Linux
 
-Aplicación gráfica experimental para montar Google Drive en Linux con rclone, FUSE y systemd de usuario. Pensada para trabajar desde Nautilus y ONLYOFFICE.
+Asistente gráfico GTK3 para integrar **Google Drive con Ubuntu 26.04**, Nautilus y ONLYOFFICE mediante rclone, FUSE y systemd de usuario.
 
-> **Estado: beta privada.** Aún no se ha probado de principio a fin en una instalación limpia. No publicar ni distribuir antes de la revisión.
+> **Estado: beta inicial.** El flujo de montaje se reprodujo manualmente en Ubuntu 26.04, pero esta aplicación gráfica aún necesita pruebas en equipos de terceros. No es un cliente oficial de Google.
 
-## Requisitos
-
-Ubuntu con Python 3, GTK3, rclone y fusermount3.
+## Instalación
 
 ```bash
+sudo apt update
 sudo apt install rclone fuse3 python3-gi gir1.2-gtk-3.0
 python3 drivebridge.py
 ```
 
-## Configuración
+1. Pulsa **Configurar Google** para ejecutar `rclone config` en una terminal.
+2. Crea un remoto de tipo `drive`. Para evitar límites de la aplicación compartida, crea tus propias credenciales OAuth de tipo **Desktop** en Google Cloud y habilita Google Drive API.
+3. Agrega tu cuenta a **usuarios de prueba** si el proyecto OAuth está en modo Prueba. En ese modo pueden existir restricciones de autorización y caducidad de tokens; consulta la documentación de Google.
+4. Autoriza el navegador, elige el remoto y pulsa **Instalar montaje**.
+5. Comprueba el servicio y abre `~/GoogleDrive` desde Nautilus.
 
-1. Configura un remoto Google Drive mediante `rclone config`, con tu propio cliente OAuth.
-2. Abre DriveBridge y selecciona el remoto.
-3. Instala el servicio de montaje.
-4. Comprueba que el montaje funciona y prueba lectura/escritura en Nautilus y ONLYOFFICE.
+## Configuración validada
 
-El programa **no debe recibir ni almacenar client secrets ni tokens**. No subir `rclone.conf` al repositorio.
+`--vfs-cache-mode=full --vfs-cache-max-size=10G --vfs-cache-max-age=24h --vfs-write-back=10s --buffer-size=32M --dir-cache-time=24h --poll-interval=1m`
 
-## Pendiente: reautorización a los siete días
+El servicio systemd usa `Type=notify`, `Restart=on-failure`, y se inicia con la sesión del usuario. El directorio `~/GoogleDrive` es un punto de montaje, **no una copia local independiente**. Los cambios pueden estar pendientes de subir: no cierres sesión ni desmontes mientras haya escrituras pendientes.
 
-Los tokens de actualización de OAuth en modo **Testing/Prueba** pueden caducar a los siete días cuando se solicitan permisos de Drive. No se ha confirmado aún en esta instalación. Se solicitan aportaciones para reproducirlo, evaluar el paso a Producción y diseñar una reautorización segura.
+## Seguridad
 
-## Evidencia visual
+**Nunca publiques** `rclone.conf`, archivos OAuth JSON, tokens, claves, capturas de secretos o registros que los contengan. El instalador no copia credenciales al repositorio. Si se ha mostrado un secreto en público, rótalo en Google Cloud y revoca tokens expuestos. No ejecutes como root.
 
-Las imágenes preparadas para documentación son **recreaciones anonimizadas**; no se publican las capturas originales porque pueden contener datos personales o secretos. Se añadirán las capturas revisadas durante la prueba en máquina virtual.
+## Limitaciones
 
-## Licencia
+No se garantiza compatibilidad completa con todos los formatos de Microsoft Office ni edición simultánea. Una interrupción de red puede retrasar subidas. La app requiere entorno gráfico y no instala automáticamente ONLYOFFICE. La instalación en otras distribuciones no está validada.
 
-MIT. Consulta [LICENSE](LICENSE).
+## Archivos
+
+- `drivebridge.py`: asistente gráfico.
+- `scripts/install.sh`: crea el servicio systemd.
+- `scripts/diagnose.sh`: diagnóstico.
+- `scripts/uninstall.sh`: desmontaje y eliminación del servicio.
+- `docs/GOOGLE_CLOUD.md`: guía de OAuth.
+
+Licencia MIT. Contribuciones y pruebas bienvenidas.
+
+## Evidencias visuales seguras
+
+Estas ilustraciones son **recreaciones anonimizadas**, basadas en los resultados de la instalación. No se publican capturas originales porque contienen credenciales OAuth, tokens, identificadores y datos personales.
+
+![OAuth](docs/images/oauth.png)
+![Montaje](docs/images/mount.png)
+![Servicio](docs/images/service.png)
+
+## Pendiente: OAuth y reautorización a los siete días
+
+En estado **Prueba** de OAuth externo, los tokens de actualización para permisos de Drive pueden caducar a los siete días. **No está confirmado todavía en esta instalación.** Solicitamos aportaciones para comprobarlo y estudiar el modo Producción y la reautorización segura. Ver [problemas conocidos](docs/KNOWN_ISSUES.md).
+
+**Este paquete es una beta para revisión privada. No se ha publicado en foros.**
+
+## Versión 0.2 — asistente gráfico
+
+El botón **Crear conexión y autorizar en Google** configura un remoto Drive con el OAuth de escritorio del usuario y abre un flujo de autorización mediante `rclone config reconnect`, sin abrir una terminal externa. Cuando rclone muestra un enlace local, pulsa **Abrir enlace de autorización**. Si solicita una respuesta, escríbela en el campo correspondiente.
+
+> **Beta experimental:** el flujo de OAuth aún requiere validación real en Ubuntu 26.04 con una cuenta de pruebas. Los secretos se guardan en `rclone.conf` local y pueden aparecer brevemente en los argumentos del proceso `rclone config create`; no utilices equipos multiusuario no confiables. No compartas logs o capturas sin revisarlos.
+
+Ejecutar: `python3 drivebridge.py`. Dependencias: `sudo apt install python3-gi gir1.2-gtk-3.0 rclone fuse3`.
+
+## Crear credenciales OAuth desde DriveBridge
+
+La pestaña **Conectar Google** incluye enlaces directos a [habilitar Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) y a [crear credenciales OAuth2](https://console.cloud.google.com/apis/credentials). Selecciona **Aplicación de escritorio** para el ID de cliente OAuth. El usuario debe configurar el consentimiento OAuth y los usuarios de prueba cuando corresponda.
+
+
+## Versión 0.2.4 Beta — OAuth desde la interfaz
+
+- En una sesión gráfica, DriveBridge responde automáticamente **Sí** a la pregunta inicial `Use auto config?` de `rclone config reconnect`.
+- El botón **Autorizar conexión existente** reintenta OAuth sin modificar el remoto ni pedir nuevamente credenciales.
+- Si rclone solicita otra respuesta, aparece un diálogo gráfico.
+- El navegador se abre desde rclone; si falla, se ofrece un botón para abrir el enlace.
+- La aplicación verifica el acceso a Drive antes de anunciar éxito.
+- Para cancelar una autorización iniciada manualmente en otra terminal, pulsa `Ctrl+C` allí antes de probar esta versión.
+
+**Estado:** validación estática de Python realizada; pendiente prueba OAuth real en Ubuntu 26.04.
+
+
+### Versión 0.2.5 Beta — preguntas automáticas
+
+- Contesta automáticamente `y` a **Use auto config?** solo en sesión gráfica.
+- Contesta automáticamente `n` a **Shared Drive?** para Drive personal; si se marca la casilla Workspace, contesta `y`.
+- Las preguntas desconocidas aparecen en un diálogo y **nunca se contestan automáticamente**.
+- La pestaña Actividad dispone de desplazamiento vertical, seguimiento de eventos nuevos y botón **Ir al final**.
+- OAuth sigue requiriendo consentimiento del usuario en Google.
+
+
+## v0.3.0 Beta — Formulario previo a la configuración
+La pestaña **2 · Formulario** reúne las decisiones que normalmente requieren respuestas interactivas:
+tipo de unidad (personal o compartida), autorización en navegador o manual, permisos
+de Drive, caché VFS y tamaño. Se aplican al crear la conexión y al instalar el servicio.
+La carpeta de montaje se muestra, pero en esta beta se restringe a `~/GoogleDrive`
+para evitar instalaciones inesperadas. La autorización en Google siempre requiere
+consentimiento humano. Las preguntas desconocidas de rclone aparecen en un diálogo
+interactivo y no se responden arbitrariamente.
+
+**Advertencia de seguridad:** la creación inicial pasa temporalmente Client ID y
+Client Secret como argumentos de rclone; usa esta beta solo en equipos de confianza.
