@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from drivebridge import DriveBridge, DriveQuota, Gio, GLib, Gtk, MOUNT_DIR, MountStatus, query_quota
+from drivebridge import (DriveBridge, DriveQuota, Gio, GLib, Gtk, MOUNT_DIR, MountStatus,
+                         RECOVERY_DELAY, RECOVERY_STABLE, query_mount_status, query_quota,
+                         request_mount_recovery)
 
 
 class DashboardTests(unittest.TestCase):
@@ -18,6 +20,7 @@ class DashboardTests(unittest.TestCase):
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.theme_file = Path(temp) / 'gdrivebridge' / 'theme'
         self.enterContext(patch.object(GLib, 'get_user_config_dir', return_value=temp))
+        self.enterContext(patch.object(GLib, 'get_user_runtime_dir', return_value=temp))
         self.settings = Gtk.Settings.get_default()
         old_theme = self.settings.props.gtk_application_prefer_dark_theme
         self.addCleanup(setattr, self.settings.props, 'gtk_application_prefer_dark_theme', old_theme)
@@ -154,8 +157,37 @@ class DashboardTests(unittest.TestCase):
             for _ in range(2):
                 self.window.show_mount_status(MountStatus('failed', 'enabled', False, 'start-limit-hit'))
         self.assertEqual([call.args[0] for call in notify.call_args_list],
-                         ['Montaje desconectado', 'Montaje recuperado', 'Error de montaje'])
+                         ['Montaje desconectado', 'Montaje recuperado', 'Límite de arranques alcanzado'])
         self.assertIn('límite de arranques', notify.call_args.args[1])
+
+    def test_waits_before_attempting_recovery_and_does_not_retry_same_failure(self):
+        failed_at = 100_000_000
+        status = MountStatus('failed', 'enabled', False, 'exit-code', failed_at,
+                             mount_free=True, journal_limit=True)
+        with patch('drivebridge.time.monotonic', return_value=100 + RECOVERY_DELAY - 1) as clock, \
+             patch('drivebridge.request_mount_recovery', return_value='queued') as recovery, \
+             patch.object(self.window, 'refresh_status'):
+            self.window.show_mount_status(status)
+            recovery.assert_not_called()
+            clock.return_value += 1
+            self.window.show_mount_status(status)
+            self.window.show_mount_status(status)
+        recovery.assert_called_once_with(failed_at, self.window.recovery_marker)
+
+    def test_recovery_budget_only_rearms_after_stable_mount_or_uninstallation(self):
+        marker = self.window.recovery_marker
+        marker.parent.mkdir()
+        marker.write_text('fixture', encoding='utf-8')
+        status = MountStatus('active', 'enabled', True, active_since=100_000_000)
+        with patch('drivebridge.time.monotonic', return_value=100 + RECOVERY_STABLE - 1) as clock:
+            self.window.show_mount_status(status)
+            self.assertTrue(marker.exists())
+            clock.return_value += 1
+            self.window.show_mount_status(status)
+            self.assertFalse(marker.exists())
+            marker.write_text('fixture', encoding='utf-8')
+            self.window.show_mount_status(MountStatus('inactive', 'not-installed', False))
+            self.assertFalse(marker.exists())
 
     def test_notifies_remote_failure_only_if_repeated_and_then_recovery(self):
         self.window.remote.append_text('Fixture')
@@ -190,6 +222,61 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual((self.window.config_dir / 'notifications').read_text(encoding='utf-8'), 'on\n')
         self.window.exit_application()
         self.assertTrue(self.window.closed)
+
+
+class MountRecoveryTests(unittest.TestCase):
+    def test_systemd_can_report_exit_code_even_after_start_limit(self):
+        service = subprocess.CompletedProcess([], 0,
+            'LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\nResult=exit-code\n'
+            'InactiveEnterTimestampMonotonic=120000000\nStartLimitBurst=5\nNRestarts=5\n', '')
+        mount = subprocess.CompletedProcess([], 1, '', '')
+        for timestamp, expected in [(120_020_000, True), (105_000_000, False)]:
+            record = ('{"__MONOTONIC_TIMESTAMP": "%d", "MESSAGE": '
+                      '"drivebridge-rclone.service: Start request repeated too quickly."}' % timestamp)
+            journal = subprocess.CompletedProcess([], 0, record, '')
+            with self.subTest(timestamp=timestamp), patch('drivebridge.dashboard_command',
+                    side_effect=[service, mount, journal]) as command:
+                status = query_mount_status()
+            self.assertEqual(status.limit_hit, expected)
+            self.assertTrue(status.mount_free)
+            self.assertIn('--boot', command.call_args.args[0])
+
+    def test_recovery_is_reserved_once_even_if_a_new_application_attempts_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / 'private' / 'mount-recovery'
+            status = MountStatus('failed', 'enabled', False, 'start-limit-hit', 42, mount_free=True)
+            with patch('drivebridge.query_mount_status', return_value=status), \
+                 patch('drivebridge.dashboard_command',
+                       return_value=subprocess.CompletedProcess([], 0)) as command:
+                self.assertEqual(request_mount_recovery(42, marker), 'queued')
+                self.assertEqual(request_mount_recovery(42, Path(str(marker))), 'already-attempted')
+            self.assertEqual([call.args[0] for call in command.call_args_list], [
+                ['systemctl', '--user', 'reset-failed', 'drivebridge-rclone.service'],
+                ['systemctl', '--user', 'start', '--no-block', 'drivebridge-rclone.service'],
+            ])
+
+    def test_recovery_preserves_existing_mount_and_skips_obsolete_requests(self):
+        occupied = MountStatus('failed', 'enabled', False, 'start-limit-hit', 42)
+        changed = MountStatus('failed', 'enabled', False, 'start-limit-hit', 84, mount_free=True)
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / 'mount-recovery'
+            for status in (occupied, changed):
+                with self.subTest(status=status), patch('drivebridge.query_mount_status', return_value=status), \
+                     patch('drivebridge.dashboard_command') as command:
+                    self.assertEqual(request_mount_recovery(42, marker), 'changed')
+                    command.assert_not_called()
+            self.assertFalse(marker.exists())
+
+    def test_systemctl_failure_still_consumes_the_attempt(self):
+        status = MountStatus('failed', 'enabled', False, 'start-limit-hit', 42, mount_free=True)
+        with tempfile.TemporaryDirectory() as folder, \
+             patch('drivebridge.query_mount_status', return_value=status), \
+             patch('drivebridge.dashboard_command',
+                   return_value=subprocess.CompletedProcess([], 1)) as command:
+            marker = Path(folder) / 'mount-recovery'
+            self.assertEqual(request_mount_recovery(42, marker), 'start-error')
+            self.assertEqual(request_mount_recovery(42, marker), 'already-attempted')
+            command.assert_called_once()
 
 
 class QuotaTests(unittest.TestCase):

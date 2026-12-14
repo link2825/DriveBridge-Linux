@@ -23,6 +23,7 @@ python3 drivebridge.py
 - **Almacenamiento** consulta la cuota que informa rclone para la conexión seleccionada. Cuando el servidor informa la cuota global de Google se incluye el uso de otros servicios de la cuenta. Las unidades compartidas y las cuentas sin datos de cuota pueden mostrar información parcial.
 - **Conexión automática** controla el inicio del servicio systemd al iniciar sesión. Antes de instalar el montaje guarda la preferencia para la instalación. Cambiarla después deja el montaje actual en funcionamiento.
 - **Notificaciones** avisa de la desconexión, recuperación y fallos del montaje y de problemas reiterados al consultar Google Drive. Con las notificaciones activadas, cerrar la ventana deja el monitor en segundo plano. El botón **Salir** termina la app y el monitor. Para recibir avisos después de volver a iniciar sesión, abre GdriveBridge Linux.
+- **Límite de arranques** se muestra en Inicio y Actividad cuando systemd agota los reintentos. Con la app en ejecución, espera al menos un minuto y solicita un solo arranque de recuperación si el punto de montaje está libre. El intento queda registrado durante la sesión aunque cierres y vuelvas a abrir la app. Tras cinco minutos de montaje estable, o después de retirar el servicio, vuelve a quedar disponible. Si se agota otra vez el límite antes de eso, revisa Actividad y corrige el fallo antes de volver a montar.
 
 ## Configuración validada
 

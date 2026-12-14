@@ -30,6 +30,9 @@ MOUNT_DIR = Path.home() / 'GoogleDrive'
 THEMES = {'system': 'Automático', 'light': 'Claro', 'dark': 'Oscuro'}
 SYSTEMCTL = ['systemctl', '--user']
 QUOTA_INTERVAL = 120
+RECOVERY_DELAY = 60
+RECOVERY_STABLE = 300
+START_LIMIT_MESSAGE = 'Start request repeated too quickly.'
 SIDEBAR_ICONS = {
     'home': 'go-home-symbolic', 'accounts': 'system-users-symbolic',
     'mount': 'drive-harddisk-symbolic', 'activity': 'utilities-system-monitor-symbolic',
@@ -101,21 +104,81 @@ class MountStatus:
     startup: str
     mounted: bool | None
     result: str = ''
+    failed_at: int = 0
+    active_since: int = 0
+    mount_free: bool = False
+    journal_limit: bool = False
+
+    @property
+    def limit_hit(self):
+        return self.service == 'failed' and (self.result == 'start-limit-hit' or self.journal_limit)
+
+
+def journal_reached_start_limit(failed_at):
+    if not failed_at:
+        return False
+    entry = dashboard_command(['journalctl', '--user', '--boot', '--unit', SERVICE,
+                               '--no-pager', '--output=json', '--lines=1',
+                               '--grep=Start request repeated too quickly[.]$'])
+    if not entry or entry.returncode or not entry.stdout.strip():
+        return False
+    try:
+        event = json.loads(entry.stdout)
+        emitted_at = int(event['__MONOTONIC_TIMESTAMP'])
+        message = event['MESSAGE']
+    except (ValueError, KeyError, TypeError):
+        return False
+    # El diario puede registrar el aviso justo después de que systemd cambie de estado.
+    return (isinstance(message, str) and message.endswith(START_LIMIT_MESSAGE)
+            and abs(failed_at - emitted_at) <= 2_000_000)
 
 
 def query_mount_status():
     status = dashboard_command([*SYSTEMCTL, 'show', SERVICE,
-                                '--property=LoadState,ActiveState,UnitFileState,Result'])
+                                '--property=LoadState,ActiveState,UnitFileState,Result,'
+                                'InactiveEnterTimestampMonotonic,ActiveEnterTimestampMonotonic,'
+                                'StartLimitBurst,NRestarts'])
     properties = dict(line.split('=', 1) for line in status.stdout.splitlines()
                       if '=' in line) if status else {}
     startup = ('not-installed' if properties.get('LoadState') == 'not-found'
                else properties.get('UnitFileState') or 'unknown')
     mount = dashboard_command(['findmnt', '-rn', '-M', str(MOUNT_DIR), '-o', 'FSTYPE'])
     mounted = None
+    mount_free = False
     if mount and mount.returncode in (0, 1) and not mount.stderr.strip():
         mounted = mount.returncode == 0 and mount.stdout.strip() == 'fuse.rclone'
-    return MountStatus(properties.get('ActiveState') or 'desconocido', startup, mounted,
-                       properties.get('Result', ''))
+        mount_free = mount.returncode == 1
+    state = properties.get('ActiveState') or 'desconocido'
+    result = properties.get('Result', '')
+    failed_at = properties.get('InactiveEnterTimestampMonotonic', '')
+    active_since = properties.get('ActiveEnterTimestampMonotonic', '')
+    failed_at = int(failed_at) if failed_at.isdecimal() else 0
+    active_since = int(active_since) if active_since.isdecimal() else 0
+    burst, restarts = (properties.get(name, '') for name in ('StartLimitBurst', 'NRestarts'))
+    retry_limit = burst.isdecimal() and restarts.isdecimal() and 0 < int(burst) <= int(restarts)
+    journal_limit = (state == 'failed' and result != 'start-limit-hit' and retry_limit
+                     and journal_reached_start_limit(failed_at))
+    return MountStatus(state, startup, mounted, result, failed_at, active_since, mount_free, journal_limit)
+
+
+def request_mount_recovery(failed_at, marker):
+    status = query_mount_status()
+    if not status.limit_hit or status.failed_at != failed_at or not status.mount_free:
+        return 'changed'
+    try:
+        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Reserva el intento antes de rearmar systemd, incluso si la app se cierra.
+        with marker.open('x', encoding='utf-8') as reservation:
+            reservation.write(f'{failed_at}\n')
+    except FileExistsError:
+        return 'already-attempted'
+    except OSError:
+        return 'state-error'
+    reset = dashboard_command([*SYSTEMCTL, 'reset-failed', SERVICE])
+    if not reset or reset.returncode:
+        return 'start-error'
+    start = dashboard_command([*SYSTEMCTL, 'start', '--no-block', SERVICE])
+    return 'queued' if start and not start.returncode else 'start-error'
 
 
 @dataclass(frozen=True)
@@ -167,12 +230,17 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.auto_preference = self.read_preference('autostart', 'on') != 'off'
         self.mount_status = None
         self.startup_busy = False
+        self.mount_action_busy = False
+        self.recovery_busy = False
+        self.recovery_checked = 0
+        self.recovery_marker = Path(GLib.get_user_runtime_dir()) / 'gdrivebridge' / 'mount-recovery'
         self.status_busy = False
         self.log_next_status = False
         self.monitor_source = 0
         self.closed = False
         self.previous_mount = None
         self.previous_failure = False
+        self.previous_limit = False
         self.had_mount = False
         self.quota_request = 0
         self.remotes_request = 0
@@ -1043,10 +1111,12 @@ class DriveBridge(Gtk.ApplicationWindow):
             auto = self.mount_status.startup == 'enabled'
         if self.confirm('Instalar montaje', 'Montará ' + remote + ': en ~/GoogleDrive con caché VFS '
                         + mode + ' (' + cache + ').'):
+            self.mount_action_busy = True
             self.async_command(['bash', str(ROOT / 'scripts/install.sh'), remote, mode, cache,
                                 'on' if auto else 'off'], self._installed, timeout=90)
 
     def _installed(self, ok):
+        self.mount_action_busy = False
         self.refresh_status(log_status=True)
         if ok:
             self.log('Operación de montaje completada.')
@@ -1067,7 +1137,9 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.mount_status = status
         self.status_busy = False
         caption = {True: 'Montado', False: 'Sin montaje', None: 'Estado desconocido'}[status.mounted]
-        if status.service == 'failed' and not status.mounted:
+        if status.limit_hit:
+            caption = 'Límite de arranques'
+        elif status.service == 'failed' and not status.mounted:
             caption = 'Error de montaje'
         label = f'Servicio: {status.service} · Montaje: {caption.lower()}'
         if status.result and status.result != 'success':
@@ -1087,12 +1159,18 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.log_next_status = False
         self.update_startup_control()
         self.report_mount_change(status)
+        self.check_mount_recovery(status)
 
     def report_mount_change(self, status):
-        if status.service == 'failed' and not self.previous_failure:
-            body = ('El servicio agotó el límite de arranques. Consulta Actividad.'
-                    if status.result == 'start-limit-hit' else 'El servicio de montaje falló. Consulta Actividad.')
-            self.notify_desktop('Error de montaje', body, urgent=True)
+        if status.limit_hit and not self.previous_limit:
+            body = 'Systemd agotó el límite de arranques del montaje.'
+            if self.recovery_marker.exists():
+                body += ' Ya se usó el intento de recuperación. Consulta Actividad.'
+            elif status.failed_at and status.mount_free:
+                body += ' La app esperará al menos un minuto antes de intentar recuperarlo una vez.'
+            self.notify_desktop('Límite de arranques alcanzado', body, urgent=True)
+        elif status.service == 'failed' and not self.previous_failure:
+            self.notify_desktop('Error de montaje', 'El servicio de montaje falló. Consulta Actividad.', urgent=True)
         elif status.mounted is False and self.previous_mount is True:
             self.notify_desktop('Montaje desconectado', 'Google Drive ya no está montado.')
         elif status.mounted is True and self.previous_mount is False and self.had_mount:
@@ -1103,6 +1181,42 @@ class DriveBridge(Gtk.ApplicationWindow):
             self.previous_mount = status.mounted
         if status.service != 'desconocido':
             self.previous_failure = status.service == 'failed'
+            self.previous_limit = status.limit_hit
+
+    def check_mount_recovery(self, status):
+        if self.recovery_busy or self.mount_action_busy:
+            return
+        now = time.monotonic()
+        stable = (status.service == 'active' and status.mounted is True and status.active_since
+                  and now - status.active_since / 1_000_000 >= RECOVERY_STABLE)
+        if stable or status.startup == 'not-installed':
+            if self.recovery_marker.exists():
+                try:
+                    self.recovery_marker.unlink(missing_ok=True)
+                except OSError:
+                    return
+            self.recovery_checked = 0
+            return
+        if (not status.limit_hit or not status.mount_free or not status.failed_at
+                or status.failed_at == self.recovery_checked
+                or now - status.failed_at / 1_000_000 < RECOVERY_DELAY
+                or self.recovery_marker.exists()):
+            return
+        self.recovery_checked = status.failed_at
+        self.recovery_busy = True
+        self.run_dashboard_task(lambda: request_mount_recovery(status.failed_at, self.recovery_marker),
+                                self.mount_recovery_finished)
+
+    def mount_recovery_finished(self, result):
+        self.recovery_busy = False
+        if result == 'queued':
+            self.log('Se solicitó un único arranque de recuperación del montaje.')
+        elif result in ('state-error', 'start-error'):
+            message = ('No se pudo reservar el intento de recuperación.'
+                       if result == 'state-error' else 'Systemd no pudo iniciar la recuperación del montaje.')
+            self.log(message)
+            self.notify_desktop('Recuperación interrumpida', message, urgent=True)
+        self.refresh_status()
 
     def update_startup_control(self):
         startup = self.mount_status.startup
@@ -1148,6 +1262,7 @@ class DriveBridge(Gtk.ApplicationWindow):
 
     def uninstall(self, *_):
         if self.confirm('Desactivar montaje', 'Cierra ONLYOFFICE y asegúrate de que todas las escrituras pendientes se han subido.'):
+            self.mount_action_busy = True
             self.async_command(['bash', str(ROOT / 'scripts/uninstall.sh'), '--yes'], self._installed)
 
     def close_window(self, *_):
