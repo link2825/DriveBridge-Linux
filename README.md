@@ -4,6 +4,8 @@
 
 Monta Google Drive como una carpeta de Ubuntu y abre tus archivos desde Nautilus. GDrive Linux es una aplicación de terceros que utiliza rclone y systemd de usuario. El instalador se ha probado en **Ubuntu 26.04 con GNOME**.
 
+![Inicio de GDrive Linux con Google Drive montado y conexión automática activada](docs/images/0.4.0-13/inicio.png)
+
 ## Instalar la versión estable
 
 1. Descarga [gdrivebridge-linux_0.4.0-13_all.deb](https://github.com/link2825/DriveBridge-Linux/releases/download/v0.4.0-13/gdrivebridge-linux_0.4.0-13_all.deb).

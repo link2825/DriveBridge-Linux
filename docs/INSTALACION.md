@@ -23,6 +23,8 @@ APT instala también las dependencias. Si guardaste el archivo en otra carpeta, 
 
 En **Cuentas**, abre **Guía visual** junto a **Conectar una cuenta** para seguir los pasos con ilustraciones. En los pasos con una acción disponible, usa el botón que aparece debajo de la instrucción. La guía empieza en **Crea tu cliente Personal**. La guía queda arriba de Cuentas y Montaje mientras realizas los pasos. Si pulsas **Ocultar guía**, usa **Volver a la guía** para retomar. La cuenta de las ilustraciones es ficticia. Usa tu cuenta habitual.
 
+![Cuentas en GDrive Linux con el botón Guía visual y los pasos de autorización](images/0.4.0-13/cuentas.png)
+
 Si prefieres hacer el recorrido desde **Cuentas**, usa este orden:
 
 1. En **Inicio**, pulsa **Configurar Google Drive**.
@@ -49,7 +51,19 @@ Para configurar solo lectura, antes de pulsar **Autorizar en Google** abre **Con
 5. En el explorador, abre un archivo de tu Drive y confirma que puedes leer su contenido.
 6. En **Inicio**, selecciona tu conexión en **Cuenta** y activa **Conexión automática de esta cuenta** si quieres montar Drive al iniciar sesión.
 
+![Pantalla Montaje de GDrive Linux con el estado Montado y el botón Abrir Google Drive](images/0.4.0-13/montaje.png)
+
 Las conexiones nuevas se montan en `~/GoogleDrives/<conexión>`. Si ya tenías un montaje compatible en `~/GoogleDrive`, se conserva esa ruta.
+
+## 4. Consulta Actividad y Ajustes
+
+Abre **Actividad** para ver el estado del servicio y los eventos del montaje. Revisa el registro antes de compartirlo al pedir ayuda.
+
+![Actividad con el registro de un servicio activo y Google Drive montado](images/0.4.0-13/actividad.png)
+
+En **Ajustes**, puedes cambiar el tema de la aplicación y consultar si hay una versión más reciente.
+
+![Ajustes con el selector de tema y el botón Buscar actualizaciones](images/0.4.0-13/ajustes.png)
 
 ## Si te quedas en algún paso
 
