@@ -1,6 +1,10 @@
 debian/bin/gdrivebridge-linux usr/bin
 drivebridge.py usr/lib/gdrivebridge-linux
+oauth.py usr/lib/gdrivebridge-linux
+mounts.py usr/lib/gdrivebridge-linux
 updates.py usr/lib/gdrivebridge-linux
+visual_guide.py usr/lib/gdrivebridge-linux
+docs/guia-visual/*.svg usr/share/doc/gdrivebridge-linux/docs/guia-visual
 usr/lib/gdrivebridge-linux/version
 assets/gdrivebridge-linux.png usr/share/gdrivebridge-linux
 scripts/diagnose.sh usr/lib/gdrivebridge-linux/scripts
@@ -8,3 +12,6 @@ scripts/install.sh usr/lib/gdrivebridge-linux/scripts
 scripts/mount-profile.sh usr/lib/gdrivebridge-linux/scripts
 scripts/uninstall.sh usr/lib/gdrivebridge-linux/scripts
 debian/io.github.link2825.GdriveBridgeLinux.desktop usr/share/applications
+docs/GOOGLE_CLOUD.md usr/share/doc/gdrivebridge-linux/docs
+docs/INSTALACION.md usr/share/doc/gdrivebridge-linux/docs
+docs/KNOWN_ISSUES.md usr/share/doc/gdrivebridge-linux/docs

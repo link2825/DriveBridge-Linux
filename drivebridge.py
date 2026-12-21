@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""GdriveBridge Linux — GTK3 desktop integration for Google Drive."""
+"""GDrive Linux — GTK3 desktop integration for Google Drive."""
 from __future__ import annotations
 
-import json
+import http.client
 import os
-import pty
 import re
-import select
-import subprocess
 import tempfile
 import threading
 import time
@@ -15,9 +12,13 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 
+from mounts import LEGACY_TARGET, SYSTEMCTL, account_target, mount_snapshot, query_quota, request_mount_recovery
+from oauth import OAuthSession, create_drive_remote, dashboard_command, drive_access_error, read_desktop_credentials
 from updates import CHECK_INTERVAL, ReleaseCheckError, Version, available_release, installed_version
+from visual_guide import VisualGuide
 
 GOOGLE_CLOUD_PROJECT_URL = 'https://console.cloud.google.com/projectcreate'
+GOOGLE_CLOUD_PERSONAL_URL = 'https://console.cloud.google.com/auth/overview/personal'
 GOOGLE_CLOUD_CREDENTIALS_URL = 'https://console.cloud.google.com/apis/credentials'
 GOOGLE_CLOUD_API_URL = 'https://console.cloud.google.com/apis/library/drive.googleapis.com'
 import gi
@@ -29,23 +30,18 @@ ROOT = Path(__file__).resolve().parent
 APP_LOGO = ROOT / 'assets' / 'gdrivebridge-linux.png'
 if not APP_LOGO.is_file():
     APP_LOGO = Path('/usr/share/gdrivebridge-linux/gdrivebridge-linux.png')
-SERVICE = 'drivebridge-rclone.service'
-APP_NAME = 'GdriveBridge Linux'
+APP_NAME = 'GDrive Linux'
 APP_ID = 'io.github.link2825.GdriveBridgeLinux'
-MOUNT_DIR = Path.home() / 'GoogleDrive'
 ACCOUNT_NAME = re.compile(r'[A-Za-z0-9_-]{1,200}')
 THEMES = {'system': 'Automático', 'light': 'Claro', 'dark': 'Oscuro'}
-SYSTEMCTL = ['systemctl', '--user']
 QUOTA_INTERVAL = 120
 RECOVERY_DELAY = 60
 RECOVERY_STABLE = 300
-START_LIMIT_MESSAGE = 'Start request repeated too quickly.'
 SIDEBAR_ICONS = {
     'home': 'go-home-symbolic', 'accounts': 'system-users-symbolic',
     'mount': 'drive-harddisk-symbolic', 'activity': 'utilities-system-monitor-symbolic',
     'settings': 'emblem-system-symbolic',
 }
-URL_RE = re.compile(r'https?://(?:127\.0\.0\.1|localhost)(?::\d+)?/[^\s\x1b]*|https://accounts\.google\.com/[^\s\x1b]*')
 
 DASHBOARD_CSS = b'''
 @define-color gdrivebridge_accent #1867dc;
@@ -94,134 +90,32 @@ button.drivebridge-primary.suggested-action:disabled {
     border-color: transparent;
     color: @theme_fg_color;
 }
+button.drivebridge-guide-action {
+    background-image: none;
+    background-color: #08735e;
+    border-color: #08735e;
+    color: white;
+}
+button.drivebridge-guide-action:hover {
+    background-color: #075f4e;
+    border-color: #075f4e;
+}
+button.drivebridge-guide-action:active {
+    background-color: #064d40;
+    border-color: #064d40;
+}
+button.drivebridge-account-action {
+    min-height: 32px;
+    padding: 2px 14px;
+    border-radius: 8px;
+}
+.drivebridge-account-icon {
+    color: @gdrivebridge_accent;
+    background-color: alpha(@gdrivebridge_accent, 0.13);
+    border-radius: 10px;
+    padding: 8px;
+}
 '''
-
-
-def dashboard_command(argv, timeout=8):
-    try:
-        return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                              timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
-        return None
-
-
-@dataclass(frozen=True)
-class MountTarget:
-    service: str
-    path: Path
-    cache: Path
-    remote: str | None = None
-
-    @property
-    def profile(self):
-        return 'account' if self.remote else 'legacy'
-
-
-LEGACY_TARGET = MountTarget(SERVICE, MOUNT_DIR, Path.home() / '.cache/rclone-vfs')
-
-
-def account_target(remote):
-    return MountTarget(f'drivebridge-rclone-{remote}.service',
-                       Path.home() / 'GoogleDrives' / remote,
-                       Path.home() / '.cache/gdrivebridge' / remote, remote)
-
-
-def legacy_remote():
-    result = dashboard_command([*SYSTEMCTL, 'show', SERVICE, '--property=ExecStart', '--value'])
-    if result and result.returncode == 0:
-        match = re.search(r'\smount ([A-Za-z0-9_-]{1,200}):\s', result.stdout)
-        if match:
-            return match.group(1)
-    return None
-
-
-def mount_snapshot(remotes):
-    owner = legacy_remote()
-    targets = [LEGACY_TARGET, *(account_target(remote) for remote in remotes if remote != owner)]
-    return owner, {target: query_mount_status(target) for target in targets}
-
-
-@dataclass(frozen=True)
-class MountStatus:
-    service: str
-    startup: str
-    mounted: bool | None
-    result: str = ''
-    failed_at: int = 0
-    active_since: int = 0
-    mount_free: bool = False
-    journal_limit: bool = False
-
-    @property
-    def limit_hit(self):
-        return self.service == 'failed' and (self.result == 'start-limit-hit' or self.journal_limit)
-
-
-def journal_reached_start_limit(failed_at, service=SERVICE):
-    if not failed_at:
-        return False
-    entry = dashboard_command(['journalctl', '--user', '--boot', '--unit', service,
-                               '--no-pager', '--output=json', '--lines=1',
-                               '--grep=Start request repeated too quickly[.]$'])
-    if not entry or entry.returncode or not entry.stdout.strip():
-        return False
-    try:
-        event = json.loads(entry.stdout)
-        emitted_at = int(event['__MONOTONIC_TIMESTAMP'])
-        message = event['MESSAGE']
-    except (ValueError, KeyError, TypeError):
-        return False
-    # El diario puede registrar el aviso justo después de que systemd cambie de estado.
-    return (isinstance(message, str) and message.endswith(START_LIMIT_MESSAGE)
-            and abs(failed_at - emitted_at) <= 2_000_000)
-
-
-def query_mount_status(target=LEGACY_TARGET):
-    status = dashboard_command([*SYSTEMCTL, 'show', target.service,
-                                '--property=LoadState,ActiveState,UnitFileState,Result,'
-                                'InactiveEnterTimestampMonotonic,ActiveEnterTimestampMonotonic,'
-                                'StartLimitBurst,NRestarts'])
-    properties = dict(line.split('=', 1) for line in status.stdout.splitlines()
-                      if '=' in line) if status else {}
-    startup = ('not-installed' if properties.get('LoadState') == 'not-found'
-               else properties.get('UnitFileState') or 'unknown')
-    mount = dashboard_command(['findmnt', '-rn', '-M', str(target.path), '-o', 'FSTYPE'])
-    mounted = None
-    mount_free = False
-    if mount and mount.returncode in (0, 1) and not mount.stderr.strip():
-        mounted = mount.returncode == 0 and mount.stdout.strip() == 'fuse.rclone'
-        mount_free = mount.returncode == 1
-    state = properties.get('ActiveState') or 'desconocido'
-    result = properties.get('Result', '')
-    failed_at = properties.get('InactiveEnterTimestampMonotonic', '')
-    active_since = properties.get('ActiveEnterTimestampMonotonic', '')
-    failed_at = int(failed_at) if failed_at.isdecimal() else 0
-    active_since = int(active_since) if active_since.isdecimal() else 0
-    burst, restarts = (properties.get(name, '') for name in ('StartLimitBurst', 'NRestarts'))
-    retry_limit = burst.isdecimal() and restarts.isdecimal() and 0 < int(burst) <= int(restarts)
-    journal_limit = (state == 'failed' and result != 'start-limit-hit' and retry_limit
-                     and journal_reached_start_limit(failed_at, target.service))
-    return MountStatus(state, startup, mounted, result, failed_at, active_since, mount_free, journal_limit)
-
-
-def request_mount_recovery(failed_at, marker, target=LEGACY_TARGET):
-    status = query_mount_status(target)
-    if not status.limit_hit or status.failed_at != failed_at or not status.mount_free:
-        return 'changed'
-    try:
-        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Reserva el intento antes de rearmar systemd, incluso si la app se cierra.
-        with marker.open('x', encoding='utf-8') as reservation:
-            reservation.write(f'{failed_at}\n')
-    except FileExistsError:
-        return 'already-attempted'
-    except OSError:
-        return 'state-error'
-    reset = dashboard_command([*SYSTEMCTL, 'reset-failed', target.service])
-    if not reset or reset.returncode:
-        return 'start-error'
-    start = dashboard_command([*SYSTEMCTL, 'start', '--no-block', target.service])
-    return 'queued' if start and not start.returncode else 'start-error'
 
 
 @dataclass
@@ -233,50 +127,16 @@ class MountHistory:
     attempted_failure: int = 0
 
 
-@dataclass(frozen=True)
-class DriveQuota:
-    reachable: bool | None
-    used: int | None = None
-    total: int | None = None
-    drive_only: bool = False
-
-
-def query_quota(remote):
-    info = dashboard_command(['rclone', 'about', '--json', '--ask-password=false', '--', remote + ':'],
-                             timeout=20)
-    if not info or info.returncode:
-        unsupported = info and "doesn't support about" in info.stderr
-        return DriveQuota(None if unsupported else False)
-    try:
-        data = json.loads(info.stdout)
-    except ValueError:
-        return DriveQuota(None)
-    if not isinstance(data, dict):
-        return DriveQuota(None)
-    used, other, total, free = (
-        value if type(value) is int and 0 <= value < 2**63 else None
-        for value in (data.get(key) for key in ('used', 'other', 'total', 'free'))
-    )
-    if used is not None and other is not None:
-        return DriveQuota(True, used + other, total)
-    if total and free is not None and free <= total:
-        return DriveQuota(True, total - free, total)
-    return DriveQuota(True, used, total, used is not None)
-
-
 class DriveBridge(Gtk.ApplicationWindow):
     def __init__(self, application=None):
         super().__init__(title=APP_NAME, application=application)
         self.set_default_size(1000, 660)
         self.connect('delete-event', self.close_window)
         self.connect('destroy', self.stop_monitoring)
-        self.master = None
         self.latest_url = None
         self.busy = False
-        self.auth_proc = None
-        self.cancel_auth = threading.Event()
         self.awaiting_prompt = False
-        self.prompt_key = None
+        self.oauth_session = None
         self.config_dir = Path(GLib.get_user_config_dir()) / 'gdrivebridge'
         self.notifications = self.read_preference('notifications', 'off') == 'on'
         self.local_version = installed_version(ROOT)
@@ -308,6 +168,8 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.remote_failures = 0
         self.notification_error_logged = False
         self.theme_controls = []
+        self.visual_guide = None
+        self.accounts_guide = None
         self.gtk_settings = self.get_settings()
         self.system_prefers_dark = self.gtk_settings.props.gtk_application_prefer_dark_theme
         self.ui()
@@ -332,8 +194,8 @@ class DriveBridge(Gtk.ApplicationWindow):
         header.pack_start(icon)
         menu_button = Gtk.MenuButton()
         menu_button.set_image(Gtk.Image.new_from_icon_name('open-menu-symbolic', Gtk.IconSize.BUTTON))
-        menu_button.set_tooltip_text('Menú de GdriveBridge Linux')
-        menu_button.get_accessible().set_name('Menú de GdriveBridge Linux')
+        menu_button.set_tooltip_text(f'Menú de {APP_NAME}')
+        menu_button.get_accessible().set_name(f'Menú de {APP_NAME}')
         menu = Gtk.Menu()
         exit_item = Gtk.MenuItem(label='Salir')
         exit_item.connect('activate', self.exit_application)
@@ -342,8 +204,21 @@ class DriveBridge(Gtk.ApplicationWindow):
         menu_button.set_popup(menu)
         header.pack_end(menu_button)
 
+        application_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(application_view)
+        self.guide_panel = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.NONE)
+        application_view.pack_start(self.guide_panel, False, False, 0)
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        self.add(box)
+        self.guide_resume = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, border_width=10,
+                                    no_show_all=True)
+        application_view.pack_start(self.guide_resume, False, False, 0)
+        self.guide_resume_text = Gtk.Label(xalign=0, wrap=True)
+        self.guide_resume.pack_start(self.guide_resume_text, True, True, 0)
+        resume_button = self.button(self.guide_resume, 'Volver a la guía', self.open_visual_guide)
+        resume_button.get_style_context().add_class('suggested-action')
+        self.guide_resume_text.show()
+        resume_button.show()
+        application_view.pack_start(box, True, True, 0)
         self.pages = Gtk.Stack()
         self.pages.set_homogeneous(False)
         self.sidebar = Gtk.ListBox()
@@ -366,11 +241,73 @@ class DriveBridge(Gtk.ApplicationWindow):
         Gtk.StyleContext.add_provider_for_screen(self.get_screen(), self.css,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
+    def open_visual_guide(self, *_):
+        if self.visual_guide is None:
+            actions = {
+                '04-personal': ('Abrir modo Personal', self.open_google_personal),
+                '06-importar': ('Elegir archivo JSON', self.import_guide_credentials),
+                '07-abrir-api': ('Abrir Google Drive API', lambda: self.open_guide_api(advance=True)),
+                '08-habilitar-api': ('Abrir Google Drive API', self.open_guide_api),
+                '09-autorizar': ('Ir a Cuentas', self.show_guide_accounts),
+                '10-permisos': ('Ir a Cuentas', self.show_guide_accounts),
+                '15-tipo-unidad': ('Ir a Cuentas', self.show_guide_accounts),
+                '11-cuenta': ('Ir a Cuentas', self.show_guide_accounts),
+                '12-montar': ('Ir a Montaje', lambda: self.pages.set_visible_child_name('mount')),
+                '13-archivo': ('Ir a Montaje', lambda: self.pages.set_visible_child_name('mount')),
+                '14-arranque': ('Ir a Inicio', lambda: self.pages.set_visible_child_name('home')),
+            }
+            self.visual_guide = VisualGuide(actions, self.leave_visual_guide, self.finish_visual_guide)
+            self.guide_panel.add(self.visual_guide)
+            self.visual_guide.show_all()
+        self.guide_panel.set_reveal_child(True)
+        self.update_guide_resume()
+
+    def leave_visual_guide(self):
+        self.guide_panel.set_reveal_child(False)
+        self.guide_resume_text.set_text('Guía visual · ' + self.visual_guide.selector.get_active_text())
+        self.update_guide_resume()
+
+    def update_guide_resume(self):
+        pending = bool(self.guide_resume_text.get_text()) and not self.guide_panel.get_reveal_child()
+        section = self.pages.get_visible_child_name()
+        self.guide_resume.set_visible(pending and section not in ('home', 'accounts'))
+        if self.accounts_guide is not None:
+            self.accounts_guide.set_visible(not self.guide_panel.get_reveal_child())
+            label = 'Volver a la guía' if pending else 'Guía visual'
+            if self.accounts_guide.get_label() != label:
+                self.accounts_guide.set_label(label)
+            self.accounts_guide.set_tooltip_text(self.guide_resume_text.get_text() if pending else None)
+
+    def finish_visual_guide(self):
+        self.leave_visual_guide()
+        self.guide_resume_text.set_text('')
+        self.update_guide_resume()
+
+    def show_guide_accounts(self):
+        self.pages.set_visible_child_name('accounts')
+        self.name.grab_focus()
+
+    def follow_guide_authorization(self, image):
+        if self.guide_panel.get_reveal_child():
+            self.visual_guide.follow_authorization(image)
+
+    def import_guide_credentials(self):
+        if self.import_desktop_credentials():
+            self.visual_guide.move(1)
+
+    def open_guide_api(self, advance=False):
+        if not self.oauth_project:
+            self.alert('Primero importa el JSON para abrir la API en el proyecto correcto.')
+            return
+        if self.open_drive_api() and advance:
+            self.visual_guide.move(1)
+
     def select_page(self, _sidebar, row):
         if row and self.pages.get_visible_child_name() != row.get_name():
             self.pages.set_visible_child_name(row.get_name())
 
     def select_sidebar_row(self, pages, _property):
+        self.update_guide_resume()
         name = pages.get_visible_child_name()
         for row in self.sidebar.get_children():
             if row.get_name() == name and not row.is_selected():
@@ -430,7 +367,23 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.update_banner_text = self.note(self.update_banner, '')
         self.button(self.update_banner, 'Ver versión disponible', self.open_update)
         page.pack_start(self.update_banner, False, False, 0)
+        setup = self.dashboard_card(page)
+        self.home_setup = setup.get_parent()
+        self.home_setup.set_no_show_all(True)
+        title = self.note(setup, '')
+        title.set_markup('<span size="x-large" weight="bold">Conecta tu Google Drive</span>')
+        self.note(setup, 'El asistente te ayuda a configurar el permiso de Google y montar tus archivos en el explorador.')
+        setup_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        setup.pack_start(setup_row, False, False, 0)
+        connect = self.button(setup_row, 'Configurar Google Drive', lambda *_: self.pages.set_visible_child_name('accounts'))
+        for css_class in ('suggested-action', 'drivebridge-primary', 'drivebridge-account-action'):
+            connect.get_style_context().add_class(css_class)
+        setup.show_all()
+
         content = self.dashboard_card(page)
+        self.home_account_card = content.get_parent()
+        self.home_account_card.set_no_show_all(True)
+        self.home_account_card.show()
         identity = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         identity.pack_start(Gtk.Image.new_from_icon_name('folder-remote-symbolic', Gtk.IconSize.DND),
                             False, False, 0)
@@ -471,6 +424,7 @@ class DriveBridge(Gtk.ApplicationWindow):
         diagnosis = Gtk.Button(label='Diagnóstico')
         diagnosis.connect('clicked', self.diagnose_mount)
         actions.add(diagnosis)
+        content.show_all()
 
         preferences = self.dashboard_card(page)
         self.auto_switch = self.preference_switch(preferences, 'Conexión automática de esta cuenta', False)
@@ -524,31 +478,156 @@ class DriveBridge(Gtk.ApplicationWindow):
 
     def build_connect(self):
         p = self.section('accounts', 'Cuentas')
-        self.note(p, 'Usa un nombre de conexión diferente para autorizar cada cuenta de Google Drive.')
-        self.shared_drive = Gtk.CheckButton(label='Usar unidad compartida de Google Workspace (Shared Drive)')
-        p.pack_start(self.shared_drive, False, False, 0)
-        self.note(p, 'Sigue los pasos en orden: crea un proyecto, habilita Drive API, configura consentimiento OAuth y genera las credenciales de escritorio.')
-        self.button(p, '1. Crear proyecto nuevo en Google Cloud', self.open_google_project)
-        self.button(p, '2. Habilitar Google Drive API', self.open_drive_api)
-        self.button(p, '3. Configurar consentimiento OAuth', self.open_google_consent)
-        self.button(p, '4. Crear Client ID y Client Secret', self.open_google_credentials)
-        self.note(p, 'En Google Cloud selecciona «Crear credenciales» → «ID de cliente de OAuth» → «Aplicación de escritorio». Si te lo solicita, configura primero la pantalla de consentimiento y añade tu cuenta como usuario de prueba.')
-        self.name = self.field(p, 'Nombre de la conexión', 'GoogleDrive')
+        heading_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        p.pack_start(heading_row, False, False, 0)
+        heading = self.note(heading_row, '')
+        heading.set_markup('<span size="x-large" weight="bold">Conectar una cuenta</span>')
+        self.accounts_guide = self.button(heading_row, 'Guía visual', self.open_visual_guide)
+        self.accounts_guide.set_valign(Gtk.Align.CENTER)
+        self.accounts_guide.set_image(Gtk.Image.new_from_icon_name('help-contents-symbolic', Gtk.IconSize.BUTTON))
+        self.accounts_guide.set_always_show_image(True)
+        for css_class in ('drivebridge-guide-action', 'drivebridge-account-action'):
+            self.accounts_guide.get_style_context().add_class(css_class)
+        self.note(p, 'Sigue estos pasos una vez. Usa la misma cuenta de Google al crear el cliente y al autorizar Drive.')
+        self.oauth_project = None
+        self.authorized_remote = None
+        self.access_check_remote = None
+        self.pending_mount_remote = None
+        setup = self.dashboard_card(p)
+        steps = (
+            ('network-server-symbolic', '1. Crea tu cliente Personal', 'En Google, elige App de escritorio y descarga el JSON.',
+             'Crear cliente', self.open_google_personal),
+            ('document-open-symbolic', '2. Importa las credenciales', 'Selecciona el JSON descargado para cargar los datos del cliente.',
+             'Importar JSON', self.import_desktop_credentials),
+            ('emblem-system-symbolic', '3. Habilita Google Drive API', 'Abre el proyecto del cliente, pulsa Habilitar y vuelve aquí.',
+             'Habilitar API', self.open_drive_api),
+        )
+        button_width = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        for index, (icon_name, title, detail, action, callback) in enumerate(steps):
+            if index:
+                setup.pack_start(Gtk.Separator(), False, False, 0)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row_icon = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON)
+            row_icon.get_style_context().add_class('drivebridge-account-icon')
+            row_icon.set_valign(Gtk.Align.CENTER)
+            row.pack_start(row_icon, False, False, 0)
+            description = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            row.pack_start(description, True, True, 0)
+            label = self.note(description, '')
+            label.set_markup(f'<b>{title}</b>')
+            self.note(description, detail).get_style_context().add_class('dim-label')
+            button = Gtk.Button(label=action, valign=Gtk.Align.CENTER)
+            button.get_style_context().add_class('drivebridge-account-action')
+            button.connect('clicked', callback)
+            button_width.add_widget(button)
+            row.pack_end(button, False, False, 0)
+            setup.pack_start(row, False, False, 0)
+
+        connection = self.dashboard_card(p)
+        caption = self.note(connection, '')
+        caption.set_markup('<b>4. Autoriza tu cuenta</b>')
+        self.name = self.field(connection, 'Nombre de la conexión', 'GoogleDrive')
         self.name.set_text('GoogleDrive')
-        self.client_id = self.field(p, 'Client ID (Google Cloud)', 'ID del cliente OAuth2')
-        self.client_secret = self.field(p, 'Client Secret (Google Cloud)', 'Secreto OAuth2', secret=True)
-        self.note(p, 'Tus credenciales se guardan únicamente en la configuración local de rclone. No se envían a DriveBridge ni a GitHub.')
-        self.build_form(p)
-        self.button(p, 'Crear conexión y autorizar en Google', self.create_connection)
-        self.button(p, 'Autorizar conexión existente (sin crear otra)', self.reconnect_existing)
-        self.note(p, 'Si Google solicita permisos, usa el navegador. En caso de preguntas adicionales de rclone, responde abajo.')
-        self.reply = self.field(p, 'Respuesta a rclone (solo si la solicita)', 'Ejemplo: y / n / 1')
-        self.button(p, 'Enviar respuesta', self.send_reply)
-        self.button(p, 'Cancelar autorización', self.cancel_authorization)
-        self.open_btn = self.button(p, 'Abrir enlace de autorización', self.open_link)
-        self.open_btn.set_sensitive(False)
+        self.credential_status = self.note(connection, 'Importa el JSON o introduce las credenciales manualmente.')
+        self.credential_status.get_style_context().add_class('dim-label')
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        connection.pack_start(actions, False, False, 0)
+        self.authorize_button = self.button(actions, 'Autorizar en Google', self.create_connection)
+        for css_class in ('suggested-action', 'drivebridge-primary', 'drivebridge-account-action'):
+            self.authorize_button.get_style_context().add_class(css_class)
+        self.reauthorize_button = self.button(actions, 'Volver a autorizar', self.reconnect_existing)
+        self.reauthorize_button.get_style_context().add_class('drivebridge-account-action')
         self.progress = Gtk.Spinner()
-        p.pack_start(self.progress, False, False, 0)
+        actions.pack_end(self.progress, False, False, 0)
+        self.access_check_button = self.button(actions, 'Verificar acceso', self.retry_drive_access)
+        self.access_check_button.set_no_show_all(True)
+        self.continue_mount_button = self.button(actions, 'Ir a Montaje', self.continue_to_mount)
+        self.continue_mount_button.set_no_show_all(True)
+        for button in (self.access_check_button, self.continue_mount_button):
+            button.get_style_context().add_class('drivebridge-account-action')
+
+        commands = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        connection.pack_start(commands, False, False, 0)
+        self.open_btn = self.button(commands, 'Abrir enlace de autorización', self.open_link)
+        self.cancel_oauth_button = self.button(commands, 'Cancelar autorización', self.cancel_authorization)
+        for button in (self.open_btn, self.cancel_oauth_button):
+            button.set_no_show_all(True)
+
+        workspace = Gtk.Expander(label='Google Workspace y proyectos OAuth existentes')
+        p.pack_start(workspace, False, False, 0)
+        links = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        workspace.add(links)
+        self.button(links, 'Crear proyecto en Google Cloud', self.open_google_project)
+        self.button(links, 'Configurar consentimiento OAuth', self.open_google_consent)
+        self.button(links, 'Abrir clientes OAuth', self.open_google_credentials)
+        manual = Gtk.Expander(label='Introducir las credenciales manualmente')
+        p.pack_start(manual, False, False, 0)
+        fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        manual.add(fields)
+        self.client_id = self.field(fields, 'ID de cliente de Google Cloud', 'ID del cliente OAuth2')
+        self.client_secret = self.field(fields, 'Secreto de cliente de Google Cloud', 'Secreto OAuth2', secret=True)
+        for field in (self.client_id, self.client_secret):
+            field.connect('changed', self.clear_imported_project)
+        self.shared_drive = Gtk.CheckButton(label='Usar unidad compartida de Google Workspace (Shared Drive)')
+        links.pack_start(self.shared_drive, False, False, 0)
+        self.build_form(p)
+        self.shared_drive.connect('toggled', lambda button: self.drive_type.set_active_id(
+            'shared' if button.get_active() else 'personal'))
+
+    def import_desktop_credentials(self, *_):
+        dialog = Gtk.FileChooserNative.new('Selecciona el JSON de Google Cloud', self,
+                                            Gtk.FileChooserAction.OPEN, 'Importar', 'Cancelar')
+        file_filter = Gtk.FileFilter()
+        file_filter.set_name('Archivos JSON')
+        file_filter.add_pattern('*.json')
+        dialog.add_filter(file_filter)
+        try:
+            if dialog.run() != Gtk.ResponseType.ACCEPT:
+                return
+            path = dialog.get_filename()
+            if not path or not Path(path).is_file():
+                raise ValueError
+            client_id, client_secret, project = read_desktop_credentials(path)
+        except (OSError, ValueError, RecursionError):
+            self.alert('Selecciona el JSON que descargaste de un cliente OAuth de escritorio de Google Cloud.')
+            return
+        finally:
+            dialog.destroy()
+        self.client_id.set_text(client_id)
+        self.client_secret.set_text(client_secret)
+        self.oauth_project = project
+        self.credential_status.set_text('Credenciales cargadas. Habilita Drive API en el paso 3 y luego autoriza tu cuenta.')
+        return True
+
+    def clear_imported_project(self, *_):
+        self.oauth_project = None
+
+    def continue_to_mount(self, *_):
+        self.pages.set_visible_child_name('mount')
+        if self.authorized_remote in self.remote_names:
+            self.remote.set_active(self.remote_names.index(self.authorized_remote))
+        else:
+            self.pending_mount_remote = self.authorized_remote
+            self.refresh_remotes()
+
+    def retry_drive_access(self, *_):
+        name = self.access_check_remote
+        self.access_check_button.hide()
+        self.credential_status.set_text('Comprobando el acceso a Google Drive…')
+        def checked(error):
+            if name == self.access_check_remote and not self.busy:
+                self.show_auth_result(name, error)
+        self.run_dashboard_task(lambda: drive_access_error(name), checked)
+
+    def show_auth_result(self, name, error):
+        self.access_check_remote = name if error else None
+        self.authorized_remote = name if error is None else None
+        self.access_check_button.set_visible(error is not None)
+        self.continue_mount_button.set_visible(error is None)
+        self.credential_status.set_text(error or 'Cuenta autorizada. Pulsa Ir a Montaje para conectar tus archivos.')
+        self.follow_guide_authorization('11-cuenta')
+        if error is None:
+            self.refresh_remotes()
 
     def build_form(self, page):
         """Declarative configuration: collect answers before running rclone."""
@@ -600,20 +679,57 @@ class DriveBridge(Gtk.ApplicationWindow):
 
     def build_mount(self):
         p = self.section('mount', 'Montaje')
-        self.note(p, 'Selecciona la conexión que quieres montar, consultar o desactivar.')
+        heading = self.note(p, '')
+        heading.set_markup('<span size="x-large" weight="bold">Montaje</span>')
+
+        connection = self.dashboard_card(p)
+        title = self.note(connection, '')
+        title.set_markup('<b>Conexión de Google Drive</b>')
+        selector = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        connection.pack_start(selector, False, False, 0)
         self.remote = Gtk.ComboBoxText()
         self.remote.get_accessible().set_name('Conexión de Google Drive')
         self.remote_handler = self.remote.connect('changed', self.update_selected_remote)
-        p.pack_start(self.remote, False, False, 0)
-        self.mount_paths = self.note(p, '')
-        self.button(p, 'Actualizar conexiones', lambda *_: self.refresh_remotes())
-        self.button(p, 'Comprobar acceso a Google Drive', self.check_remote)
-        self.button(p, 'Instalar y montar Google Drive', self.install)
-        self.button(p, 'Consultar estado', lambda *_: self.refresh_status(log_status=True))
-        self.status = self.note(p, 'Estado: pendiente')
-        self.remove_mount_button = self.button(p, 'Desactivar montaje', self.uninstall)
+        selector.pack_start(self.remote, True, True, 0)
+        refresh = self.button(selector, 'Actualizar cuentas', lambda *_: self.refresh_remotes())
+        refresh.get_style_context().add_class('drivebridge-account-action')
+        self.mount_paths = self.note(connection, '')
+        self.mount_paths.set_selectable(True)
+        self.mount_paths.get_style_context().add_class('dim-label')
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        connection.pack_start(actions, False, False, 0)
+        self.install_mount_button = self.button(actions, 'Instalar y montar', self.install)
+        for css_class in ('suggested-action', 'drivebridge-primary', 'drivebridge-account-action'):
+            self.install_mount_button.get_style_context().add_class(css_class)
+        self.check_mount_button = self.button(actions, 'Comprobar acceso', self.check_remote)
+        self.check_mount_button.get_style_context().add_class('drivebridge-account-action')
+        self.open_mount_button = self.button(actions, 'Abrir Google Drive', self.open_mount)
+        self.open_mount_button.get_style_context().add_class('drivebridge-account-action')
+        self.open_mount_button.set_no_show_all(True)
+        self.install_mount_button.set_sensitive(False)
+        self.check_mount_button.set_sensitive(False)
+
+        status = self.dashboard_card(p)
+        state_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        status.pack_start(state_row, False, False, 0)
+        title = Gtk.Label(xalign=0)
+        title.set_markup('<b>Estado del montaje</b>')
+        state_row.pack_start(title, True, True, 0)
+        self.mount_state = Gtk.Label(label='Estado desconocido')
+        self.mount_state.get_style_context().add_class('drivebridge-state')
+        state_row.pack_start(self.mount_state, False, False, 0)
+        refresh_state = self.button(state_row, 'Consultar estado', lambda *_: self.refresh_status(log_status=True))
+        refresh_state.get_style_context().add_class('drivebridge-account-action')
+        self.status = self.note(status, 'Consultando estado del montaje…')
+        self.status.get_style_context().add_class('dim-label')
+        status.pack_start(Gtk.Separator(), False, False, 0)
+        self.note(status, 'Antes de desactivar, cierra los documentos y espera a que terminen las subidas.')
+        remove_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        status.pack_start(remove_row, False, False, 0)
+        self.remove_mount_button = self.button(remove_row, 'Desactivar montaje', self.uninstall)
+        self.remove_mount_button.get_style_context().add_class('destructive-action')
+        self.remove_mount_button.get_style_context().add_class('drivebridge-account-action')
         self.remove_mount_button.set_sensitive(False)
-        self.note(p, 'Antes de desactivar: cierra documentos y espera a que finalicen las subidas pendientes de la caché.')
 
     def build_logs(self):
         p = self.section('activity', 'Actividad', scroll=False)
@@ -634,16 +750,30 @@ class DriveBridge(Gtk.ApplicationWindow):
 
     def build_settings(self):
         page = self.section('settings', 'Ajustes')
-        self.theme_row(page, 'Tema de la aplicación')
-        switch = self.preference_switch(page, 'Buscar actualizaciones automáticamente',
-                                        self.update_enabled)
+        heading = self.note(page, '')
+        heading.set_markup('<span size="x-large" weight="bold">Ajustes</span>')
+
+        appearance = self.dashboard_card(page)
+        title = self.note(appearance, '')
+        title.set_markup('<b>Apariencia</b>')
+        self.theme_row(appearance, 'Tema de la aplicación')
+
+        updates = self.dashboard_card(page)
+        title = self.note(updates, '')
+        title.set_markup('<b>Actualizaciones</b>')
+        switch = self.preference_switch(updates, 'Buscar automáticamente', self.update_enabled)
         switch.connect('notify::active', self.toggle_updates)
-        self.update_button = self.button(page, 'Buscar actualizaciones', self.check_updates)
-        self.update_status = self.note(page, 'Consulta las versiones publicadas en GitHub.')
-        self.update_link = self.button(page, 'Ver versión disponible', self.open_update)
-        self.update_link.set_sensitive(False)
-        self.note(page, 'Con las notificaciones activadas, cerrar la ventana deja la app en segundo plano. '
-                        'Selecciona Salir en el menú de la cabecera para finalizarla.')
+        updates.pack_start(Gtk.Separator(), False, False, 0)
+        self.update_status = self.note(updates, 'Consulta las versiones publicadas en GitHub.')
+        self.update_status.get_style_context().add_class('dim-label')
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        updates.pack_start(actions, False, False, 0)
+        self.update_button = self.button(actions, 'Buscar actualizaciones', self.check_updates)
+        self.update_button.get_style_context().add_class('drivebridge-account-action')
+        self.update_link = self.button(actions, 'Ver versión disponible', self.open_update)
+        for css_class in ('suggested-action', 'drivebridge-primary', 'drivebridge-account-action'):
+            self.update_link.get_style_context().add_class(css_class)
+        self.update_link.set_no_show_all(True)
 
     def toggle_updates(self, switch, _property):
         enabled = switch.get_active()
@@ -683,12 +813,12 @@ class DriveBridge(Gtk.ApplicationWindow):
             self.update_status.set_text(str(result))
             return
         self.available_update = result
-        self.update_link.set_sensitive(result is not None)
+        self.update_link.set_visible(result is not None)
         if result is None:
             self.update_banner.hide()
             self.update_status.set_text('No hay una versión publicada más reciente para este canal.')
             return
-        message = f'GdriveBridge Linux {result.tag} está disponible.'
+        message = f'{APP_NAME} {result.tag} está disponible.'
         self.update_status.set_text(message)
         self.update_banner_text.set_text(message)
         for child in self.update_banner.get_children():
@@ -902,20 +1032,13 @@ class DriveBridge(Gtk.ApplicationWindow):
 
         Gio.bus_get(Gio.BusType.SESSION, None, bus_ready)
 
-    def sanitize(self, s):
-        for secret in (self.client_secret.get_text(), self.client_id.get_text()):
-            if secret:
-                s = s.replace(secret, '[OCULTO]')
-        s = re.sub(r'(?i)(client_secret|refresh_token|access_token|token)\s*[:=]\s*\S+', r'\1=[OCULTO]', s)
-        return s
-
     def log(self, s):
         if self.closed:
             return False
         adj = self.log_scroll.get_vadjustment()
         at_bottom = adj.get_value() >= adj.get_upper() - adj.get_page_size() - 45
         b = self.log_view.get_buffer()
-        b.insert(b.get_end_iter(), self.sanitize(str(s)) + '\n')
+        b.insert(b.get_end_iter(), str(s) + '\n')
         if at_bottom:
             GLib.idle_add(self.scroll_log_to_end)
         return False
@@ -942,17 +1065,18 @@ class DriveBridge(Gtk.ApplicationWindow):
         return yes
 
     def async_command(self, argv, callback=None, timeout=60):
-        def worker():
-            try:
-                p = subprocess.run(argv, text=True, capture_output=True, timeout=timeout)
-                GLib.idle_add(self.log, (p.stdout + '\n' + p.stderr).strip() or 'Proceso completado')
-                if callback:
-                    GLib.idle_add(callback, p.returncode == 0)
-            except (OSError, subprocess.TimeoutExpired) as e:
-                GLib.idle_add(self.log, str(e))
-                if callback:
-                    GLib.idle_add(callback, False)
-        threading.Thread(target=worker, daemon=True).start()
+        def completed(result):
+            ok = result is not None and result.returncode == 0
+            if ok:
+                self.log('Operación completada.')
+            elif result is None:
+                self.log('No se pudo ejecutar la operación o se agotó el tiempo de espera.')
+            else:
+                self.log(f'La operación terminó con código {result.returncode}.')
+            if callback:
+                callback(ok)
+
+        self.run_dashboard_task(lambda: dashboard_command(argv, timeout), completed)
 
     def refresh_remotes(self):
         if self.closed:
@@ -971,253 +1095,227 @@ class DriveBridge(Gtk.ApplicationWindow):
         names = list(dict.fromkeys(line[:-1] for line in result.stdout.splitlines()
                                    if line.endswith(':') and ACCOUNT_NAME.fullmatch(line[:-1])))
         self.remote_names = names
+        self.home_setup.set_visible(not names)
+        self.home_account_card.set_visible(bool(names))
         selected = self.remote.get_active_text()
+        preferred = self.pending_mount_remote if self.pending_mount_remote in names else selected
+        if preferred == self.pending_mount_remote:
+            self.pending_mount_remote = None
         with self.remote.handler_block(self.remote_handler), self.home_remote.handler_block(self.home_remote_handler):
             for combo in (self.remote, self.home_remote):
                 combo.remove_all()
                 for name in names:
                     combo.append_text(name)
                 if names:
-                    combo.set_active(names.index(selected) if selected in names else 0)
+                    combo.set_active(names.index(preferred) if preferred in names else 0)
         if selected != self.remote.get_active_text():
             self.update_selected_remote(self.remote)
         self.refresh_status()
         self.log('Conexiones disponibles: ' + (', '.join(names) if names else 'ninguna'))
 
     def create_connection(self, *_):
-        name = self.name.get_text().strip()
-        cid = self.client_id.get_text().strip()
-        secret = self.client_secret.get_text().strip()
-        if not re.fullmatch(r'[A-Za-z0-9_-]{1,60}', name):
-            self.alert('Usa un nombre de conexión de letras, números, _ o -.')
-            return
-        if self.busy:
-            self.alert('Ya hay una autorización en curso. Puedes cancelarla con el botón correspondiente.')
-            return
-        try:
-            remotes = subprocess.run(['rclone', 'listremotes'], capture_output=True, text=True, timeout=15).stdout
-            exists = name + ':' in remotes.splitlines()
-            if exists and not self.confirm('Conexión existente', 'La conexión ya existe. ¿Reintentar su autorización sin modificar las credenciales guardadas?'):
-                return
-        except (OSError, subprocess.TimeoutExpired) as e:
-            self.alert(str(e))
-            return
-        if not exists and (not cid or not secret):
-            self.alert('Introduce Client ID y Client Secret de tu aplicación OAuth de escritorio.')
-            return
-        if not self.confirm('Crear conexión OAuth', 'rclone guardará las credenciales en ~/.config/rclone/rclone.conf. Durante la creación, los parámetros pueden ser visibles temporalmente a otros procesos del mismo usuario. ¿Continuar?'):
-            return
-        self.start_auth_session()
-        self.log(('Reintentando autorización ' if exists else 'Creando conexión ') + name + ' (credenciales ocultas)')
-        def worker():
-            try:
-                # Do not echo argv; client secret is a command-line parameter during creation.
-                if not exists:
-                    args = ['rclone', 'config', 'create', name, 'drive',
-                            'client_id', cid, 'client_secret', secret, 'scope', self.scope_mode.get_active_id() or 'drive',
-                            '--non-interactive']
-                    p = subprocess.run(args, capture_output=True, text=True, timeout=45)
-                    if p.returncode != 0:
-                        GLib.idle_add(self.log, 'No se pudo crear conexión: ' + self.redact(p.stderr[-2000:]))
-                        return
-                GLib.idle_add(self.log, 'Conexión creada. Iniciando autorización OAuth...')
-                GLib.idle_add(self.refresh_remotes)
-                self.interactive_auth(name)
-            except (OSError, subprocess.TimeoutExpired) as e:
-                GLib.idle_add(self.log, 'Error: ' + str(e))
-            finally:
-                GLib.idle_add(self.finish)
-        threading.Thread(target=worker, daemon=True).start()
-
-    def start_auth_session(self):
-        self.busy = True
-        self.cancel_auth.clear()
-        self.progress.start()
-        self.latest_url = None
-        self.open_btn.set_sensitive(False)
+        self.begin_connection(existing_only=False)
 
     def reconnect_existing(self, *_):
+        self.begin_connection(existing_only=True)
+
+    def begin_connection(self, existing_only):
         if self.busy:
             self.alert('Ya hay una autorización en curso. Cancélala antes de reintentar.')
             return
         name = self.name.get_text().strip()
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,60}', name):
-            self.alert('Introduce el nombre de la conexión existente.')
+            self.alert('Usa un nombre de conexión de letras, números, _ o -.')
             return
-        try:
-            p = subprocess.run(['rclone', 'listremotes'], capture_output=True, text=True, timeout=15)
-            if name + ':' not in p.stdout.splitlines():
-                self.alert('La conexión no existe. Primero debes crearla.')
+        # GTK settings are captured on the main thread before any worker starts.
+        client_id = self.client_id.get_text().strip()
+        client_secret = self.client_secret.get_text().strip()
+        scope = self.scope_mode.get_active_id() or 'drive'
+        shared = self.drive_type.get_active_id() == 'shared'
+        manual = self.auth_mode.get_active_id() == 'manual' or not (
+            os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
+        session = OAuthSession()
+        self.oauth_session = session
+        self.busy = True
+        self.progress.start()
+        self.latest_url = None
+        self.open_btn.hide()
+        self.cancel_oauth_button.set_sensitive(True)
+        self.cancel_oauth_button.show()
+        self.authorize_button.set_sensitive(False)
+        self.reauthorize_button.set_sensitive(False)
+        self.access_check_button.hide()
+        self.access_check_remote = None
+        self.continue_mount_button.hide()
+        self.authorized_remote = None
+        self.pending_mount_remote = None
+        self.credential_status.set_text('Consultando las conexiones de rclone…')
+
+        def connections_ready(result):
+            if session.cancelled.is_set():
+                self.credential_status.set_text('Autorización cancelada.')
+                self.finish()
                 return
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            self.alert(str(exc))
-            return
-        self.start_auth_session()
-        self.log('Iniciando autorización de conexión existente: ' + name)
-        def worker():
+            if not result or result.returncode:
+                self.credential_status.set_text('No se pudo consultar la configuración de rclone.')
+                self.finish()
+                return
+            exists = name + ':' in result.stdout.splitlines()
+            if existing_only and not exists:
+                self.credential_status.set_text('La conexión no existe. Primero debes crearla.')
+                self.finish()
+                return
+            if exists and not existing_only and not self.confirm(
+                    'Conexión existente', '¿Volver a autorizar esta conexión con sus credenciales guardadas?'):
+                self.credential_status.set_text('Autorización cancelada.')
+                self.finish()
+                return
+            if not exists and (not client_id or not client_secret):
+                self.credential_status.set_text('Importa el JSON del paso 2 antes de autorizar.')
+                self.finish()
+                return
+            if session.cancelled.is_set():
+                self.credential_status.set_text('Autorización cancelada.')
+                self.finish()
+                return
+            instruction = ('Abre el enlace de autorización cuando esté disponible.' if manual
+                           else 'Completa el permiso en el navegador y vuelve a esta ventana.')
+            self.credential_status.set_text(instruction)
+            self.follow_guide_authorization('10-permisos')
+            self.run_dashboard_task(lambda: authorize(exists), completed)
+
+        def notify(event, value):
+            def deliver():
+                if not self.closed and self.oauth_session is session and not session.cancelled.is_set():
+                    if event == 'link':
+                        self.offer_link(value)
+                    elif event in ('consent-received', 'checking-access'):
+                        self.latest_url = None
+                        self.open_btn.hide()
+                        self.credential_status.set_text(
+                            'Permiso de Google recibido. Comprobando el acceso a Drive…'
+                            if event == 'checking-access' else
+                            'Permiso de Google recibido. Terminando la configuración…'
+                        )
+                    elif event == 'shared-drive':
+                        self.present_drive_type_question()
+                    elif event == 'question':
+                        self.present_question(*value)
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(deliver)
+
+        def authorize(exists):
+            if session.cancelled.is_set():
+                return None, False
             try:
-                self.interactive_auth(name)
-            except Exception as exc:
-                GLib.idle_add(self.log, 'Error de autorización: ' + self.redact(str(exc)))
-            finally:
-                GLib.idle_add(self.finish)
-        threading.Thread(target=worker, daemon=True).start()
+                if not exists and not create_drive_remote(name, client_id, client_secret, scope):
+                    return 'No se pudo crear la conexión en rclone.', False
+                # Existing profiles keep their current setup unless the user explicitly
+                # answers an interactive question about changing it.
+                error = session.run(name, manual, None if exists else shared, notify)
+                if error is not None:
+                    return error, False
+                if session.cancelled.is_set():
+                    return None, False
+                notify('checking-access', None)
+                return drive_access_error(name), True
+            except (OSError, http.client.HTTPException, ValueError, KeyError):
+                return 'No se pudo comunicar con rclone para configurar la conexión.', False
 
-    def redact(self, text):
-        # Avoid printing OAuth authorization codes, secrets, tokens or query parameters.
-        text = URL_RE.sub('[ENLACE OAUTH OCULTO]', text)
-        return self.sanitize(text)
-
-    def interactive_auth(self, name):
-        # rclone uses an interactive terminal. PTY avoids line-buffering and
-        # lets us answer its initial 'Use auto config?' prompt automatically.
-        master, slave = pty.openpty()
-        p = None
-        try:
-            p = subprocess.Popen(['rclone', 'config', 'reconnect', name + ':'],
-                                 stdin=slave, stdout=slave, stderr=slave,
-                                 start_new_session=True, close_fds=True)
-            os.close(slave)
-            slave = -1
-            self.master = master
-            self.auth_proc = p
-            output = ''
-            auto_answered = False
-            last_url = ''
-            last_prompt = ''
-            last_handled_at = -1
-            started = time.monotonic()
-            GLib.idle_add(self.log, 'Esperando solicitud OAuth de rclone…')
-            while not self.cancel_auth.is_set() and time.monotonic() - started < 600:
-                ready, _, _ = select.select([master], [], [], 0.3)
-                if ready:
-                    try:
-                        chunk = os.read(master, 4096).decode('utf-8', 'replace')
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    output = (output + chunk)[-16000:]
-                    GLib.idle_add(self.log, self.redact(chunk.strip()))
-                    # The PTY may split prompts across reads and rclone does not
-                    # always finish prompts with a newline. Only inspect the
-                    # newest prompt, and handle each prompt once by byte offset.
-                    for url in URL_RE.findall(output):
-                        url = url.rstrip('.,);')
-                        if url != last_url:
-                            last_url = url
-                            GLib.idle_add(self.offer_link, url)
-                    prompt_match = re.search(r'(?:y/n|yes/no|y/e/d|y/n/d|[0-9]+/[0-9]+)\s*[>:]\s*$', output, re.I)
-                    if prompt_match and prompt_match.end() != last_handled_at:
-                        last_handled_at = prompt_match.end()
-                        # Capture the question immediately before this prompt,
-                        # not the entire history (which contains older prompts).
-                        before = output[:prompt_match.start()]
-                        question = before.split('\n')[-7:]
-                        context = '\n'.join(question)
-                        if re.search(r'Use\s+auto\s+config\s*\?', context, re.I):
-                            if os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'):
-                                os.write(master, b'y\n')
-                                GLib.idle_add(self.log, 'Configuración automática: Sí (sesión gráfica).')
-                            else:
-                                GLib.idle_add(self.present_question, context + '\ny/n>')
-                        elif re.search(r'Configure\s+this\s+as\s+a\s+Shared\s+Drive|Team\s+Drive', context, re.I):
-                            answer = 'y' if self.drive_type.get_active_id() == 'shared' else 'n'
-                            os.write(master, (answer + '\n').encode())
-                            GLib.idle_add(self.log, 'Unidad compartida: ' + ('Sí' if answer == 'y' else 'No (Drive personal)'))
-                        else:
-                            # Never guess on destructive, security-related or
-                            # unknown prompts: show a foreground GTK dialog.
-                            GLib.idle_add(self.present_question, context + '\n' + prompt_match.group())
-                if p.poll() is not None and not ready:
-                    break
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                GLib.idle_add(self.log, 'Autorización cancelada o tiempo de espera agotado.')
-            elif p.returncode == 0 and not self.cancel_auth.is_set():
-                # Confirm access before reporting success.
-                test = subprocess.run(['rclone', 'lsf', name + ':', '--max-depth', '1'],
-                                      capture_output=True, text=True, timeout=45)
-                if test.returncode == 0:
-                    GLib.idle_add(self.log, 'Autorización y acceso a Google Drive verificados correctamente.')
-                    GLib.idle_add(self.alert, 'Google Drive autorizado correctamente. Puedes continuar en «3 · Montaje».')
-                else:
-                    GLib.idle_add(self.log, 'OAuth terminó, pero no se pudo verificar acceso. Revisa usuario de prueba y permisos.')
+        def completed(result):
+            error, access_checked = result
+            if session.cancelled.is_set():
+                message = 'Autorización cancelada.'
+                self.credential_status.set_text(message)
+                self.log(message)
+            elif access_checked:
+                self.show_auth_result(name, error)
+                self.log(error or 'Autorización y acceso a Google Drive verificados.')
             else:
-                GLib.idle_add(self.log, 'OAuth terminó con error (código %s).' % p.returncode)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            GLib.idle_add(self.log, 'Error OAuth: ' + self.redact(str(exc)))
-        finally:
-            self.master = None
-            self.auth_proc = None
-            self.awaiting_prompt = False
-            if slave != -1:
-                try: os.close(slave)
-                except OSError: pass
-            try: os.close(master)
-            except OSError: pass
+                self.credential_status.set_text(error)
+                self.log(error)
+            self.finish()
 
-    def present_question(self, prompt):
-        if not self.busy or self.cancel_auth.is_set() or self.awaiting_prompt:
-            return False
+        self.run_dashboard_task(
+            lambda: dashboard_command(['rclone', 'listremotes', '--ask-password=false'], 15),
+            connections_ready)
+
+    def present_drive_type_question(self):
+        session = self.oauth_session
+        if session is None or session.cancelled.is_set() or self.awaiting_prompt:
+            return
         self.awaiting_prompt = True
-        dialog = Gtk.Dialog(title='DriveBridge · Respuesta necesaria', transient_for=self,
+        self.latest_url = None
+        self.open_btn.hide()
+        self.credential_status.set_text('Permiso de Google recibido. Elige el tipo de unidad para continuar.')
+        self.follow_guide_authorization('15-tipo-unidad')
+        dialog = Gtk.MessageDialog(
+            transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+            text='Tipo de unidad de Google Drive',
+            secondary_text='Elige Mi unidad personal para los archivos de tu Google Drive. '
+                           'Usa la otra opción si tu organización te dio acceso a una unidad compartida.',
+        )
+        dialog.add_button('Cancelar autorización', Gtk.ResponseType.CANCEL)
+        dialog.add_button('Unidad compartida de Workspace', Gtk.ResponseType.NO)
+        dialog.add_button('Mi unidad personal', Gtk.ResponseType.YES)
+        try:
+            answer = dialog.run()
+            if self.oauth_session is session and not session.cancelled.is_set():
+                if answer in (Gtk.ResponseType.YES, Gtk.ResponseType.NO):
+                    session.send('n' if answer == Gtk.ResponseType.YES else 'y')
+                    self.credential_status.set_text('Permiso de Google recibido. Terminando la configuración…')
+                else:
+                    self.cancel_authorization()
+        finally:
+            dialog.destroy()
+            self.awaiting_prompt = False
+
+    def present_question(self, title, options):
+        if self.oauth_session is None or self.oauth_session.cancelled.is_set() or self.awaiting_prompt:
+            return
+        self.awaiting_prompt = True
+        dialog = Gtk.Dialog(title=f'{APP_NAME} · Respuesta necesaria', transient_for=self,
                             flags=Gtk.DialogFlags.MODAL)
         dialog.add_button('Cancelar autorización', Gtk.ResponseType.CANCEL)
         dialog.add_button('Enviar respuesta', Gtk.ResponseType.OK)
         dialog.set_default_response(Gtk.ResponseType.OK)
         area = dialog.get_content_area()
-        label = Gtk.Label(label='rclone necesita una respuesta para continuar:')
-        area.pack_start(label, False, False, 8)
-        question = Gtk.Label(label=self.redact(prompt))
+        question = Gtk.Label(label=f'{title}\nOpciones: {options}')
         question.set_line_wrap(True)
-        area.pack_start(question, False, False, 6)
-        entry = Gtk.Entry()
-        entry.set_text('y' if 'y/n' in prompt.lower() else '')
-        entry.set_activates_default(True)
+        area.pack_start(question, False, False, 8)
+        entry = Gtk.Entry(activates_default=True)
         area.pack_start(entry, False, False, 8)
         dialog.show_all()
-        dialog.present()
         try:
-            response = dialog.run()
-            if response == Gtk.ResponseType.OK:
-                answer = entry.get_text().strip()
-                if re.fullmatch(r'[A-Za-z0-9_-]{1,30}', answer) and self.master is not None:
-                    os.write(self.master, (answer + '\n').encode())
-                    self.log('Respuesta enviada a rclone.')
-                else:
+            if dialog.run() == Gtk.ResponseType.OK:
+                if self.oauth_session and not self.oauth_session.send(entry.get_text().strip()):
                     self.log('Respuesta vacía o no válida.')
-            else:
+            elif self.busy:
                 self.cancel_authorization()
-        except OSError as exc:
-            self.log('Error al responder: ' + str(exc))
         finally:
             dialog.destroy()
             self.awaiting_prompt = False
-        return False
 
     def cancel_authorization(self, *_):
-        if not self.busy:
-            self.alert('No hay autorización en curso.')
-            return
-        self.cancel_auth.set()
-        self.log('Cancelando autorización...')
-        if self.auth_proc is not None and self.auth_proc.poll() is None:
-            self.auth_proc.terminate()
+        if self.oauth_session is not None:
+            self.oauth_session.cancelled.set()
+            self.latest_url = None
+            self.open_btn.hide()
+            self.cancel_oauth_button.set_sensitive(False)
+            self.credential_status.set_text('Cancelando autorización…')
 
     def offer_link(self, url):
         self.latest_url = url
-        self.open_btn.set_sensitive(True)
-        self.log('Enlace OAuth detectado. Si el navegador no se abrió, usa «Abrir enlace de autorización».')
-        # rclone opens the browser itself; fallback button remains available.
+        self.open_btn.show()
+        self.log('Enlace de autorización listo. Puedes abrirlo desde Cuentas.')
         return False
 
     def open_google_project(self, *_):
         webbrowser.open(GOOGLE_CLOUD_PROJECT_URL)
+
+    def open_google_personal(self, *_):
+        return self.open_setup_url(GOOGLE_CLOUD_PERSONAL_URL)
 
     def open_google_consent(self, *_):
         webbrowser.open('https://console.cloud.google.com/auth/overview')
@@ -1226,32 +1324,35 @@ class DriveBridge(Gtk.ApplicationWindow):
         webbrowser.open(GOOGLE_CLOUD_CREDENTIALS_URL)
 
     def open_drive_api(self, *_):
-        webbrowser.open(GOOGLE_CLOUD_API_URL)
+        url = GOOGLE_CLOUD_API_URL
+        if self.oauth_project:
+            url += '?project=' + self.oauth_project
+        return self.open_setup_url(url)
+
+    def open_setup_url(self, url):
+        try:
+            if webbrowser.open(url):
+                return True
+        except webbrowser.Error:
+            pass
+        self.alert('No se pudo abrir el navegador. Copia este enlace y ábrelo en tu navegador:\n' + url)
+        return False
 
     def open_link(self, *_):
         if self.latest_url:
-            webbrowser.open(self.latest_url)
-
-    def send_reply(self, *_):
-        if self.master is None:
-            self.alert('No hay preguntas pendientes de rclone.')
-            return
-        answer = self.reply.get_text().strip()
-        if not re.fullmatch(r'[A-Za-z0-9_-]{1,30}', answer):
-            self.alert('Responde únicamente con una opción corta (y, n, 1, etc.).')
-            return
-        try:
-            os.write(self.master, (answer + '\n').encode())
-            self.reply.set_text('')
-            self.log('Respuesta enviada.')
-        except OSError as e:
-            self.log(str(e))
+            self.open_setup_url(self.latest_url)
 
     def finish(self):
         if self.closed:
             return False
         self.busy = False
+        self.oauth_session = None
         self.progress.stop()
+        self.latest_url = None
+        self.open_btn.hide()
+        self.cancel_oauth_button.hide()
+        self.authorize_button.set_sensitive(True)
+        self.reauthorize_button.set_sensitive(True)
         self.refresh_remotes()
         return False
 
@@ -1260,8 +1361,9 @@ class DriveBridge(Gtk.ApplicationWindow):
         if not remote:
             self.alert('Selecciona una conexión.')
             return
-        self.log('Comprobando conexión a ' + remote + ':')
-        self.async_command(['rclone', 'lsf', '--max-depth', '1', '--', remote + ':'], timeout=60)
+        self.log('Comprobando acceso a Google Drive…')
+        self.run_dashboard_task(lambda: drive_access_error(remote),
+                                lambda error: self.log(error or 'Acceso a Google Drive verificado.'))
 
     def install(self, *_):
         remote = self.remote.get_active_text()
@@ -1357,16 +1459,22 @@ class DriveBridge(Gtk.ApplicationWindow):
         self.mount_status = status
         self.status.set_text(self.mount_status_text(status))
         self.mount_paths.set_text(f'Montaje: {target.path}\nCaché: {target.cache}')
-        self.home_status.set_text(self.mount_caption(status))
-        context = self.home_status.get_style_context()
-        context.remove_class('drivebridge-ready')
-        context.remove_class('drivebridge-warning')
         mounted = status is not None and status.mounted is True
-        if mounted:
-            context.add_class('drivebridge-ready')
-        elif status and status.service == 'failed':
-            context.add_class('drivebridge-warning')
+        for label in (self.home_status, self.mount_state):
+            label.set_text(self.mount_caption(status))
+            context = label.get_style_context()
+            context.remove_class('drivebridge-ready')
+            context.remove_class('drivebridge-warning')
+            if mounted:
+                context.add_class('drivebridge-ready')
+            elif status and status.service == 'failed':
+                context.add_class('drivebridge-warning')
+        selected = self.remote.get_active_text() is not None
+        self.install_mount_button.set_label('Actualizar montaje' if mounted else 'Instalar y montar')
+        self.install_mount_button.set_sensitive(selected)
+        self.check_mount_button.set_sensitive(selected)
         self.open_drive.set_sensitive(mounted)
+        self.open_mount_button.set_visible(mounted)
         self.remove_mount_button.set_sensitive(
             bool(status and status.startup not in ('not-installed', 'unknown') and target not in self.mount_actions))
         self.update_startup_control()
@@ -1508,14 +1616,14 @@ class DriveBridge(Gtk.ApplicationWindow):
     def exit_application(self, *_):
         if self.busy and not self.confirm('Autorización en curso', 'Cerrar cancelará la autorización. ¿Salir?'):
             return
-        if self.busy:
-            self.cancel_auth.set()
-            if self.auth_proc is not None and self.auth_proc.poll() is None:
-                self.auth_proc.terminate()
+        if self.oauth_session is not None:
+            self.oauth_session.cancelled.set()
         self.destroy()
 
     def stop_monitoring(self, *_):
         self.closed = True
+        if self.oauth_session is not None:
+            self.oauth_session.cancelled.set()
         if self.monitor_source:
             GLib.source_remove(self.monitor_source)
             self.monitor_source = 0

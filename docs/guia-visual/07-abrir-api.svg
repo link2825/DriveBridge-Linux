@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="332" viewBox="0 0 680 332" font-family="DejaVu Sans, sans-serif">
+<title>Conectar una cuenta</title>
+<rect x="0" y="0" width="680" height="332" rx="18" fill="#e8f2ff" stroke="none"/>
+<g transform="translate(33 31)" fill="none" stroke="#155baf" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="24" height="17" rx="3"/><path d="M8 24h12m-6-4v4"/></g>
+<text x="73" y="52" font-size="20" font-weight="700" fill="#155baf">GDrive Linux</text>
+<text x="552" y="50" font-size="16" font-weight="700" fill="#3e566d">EJEMPLO</text>
+<rect x="32" y="71" width="616" height="231" rx="14" fill="#ffffff" stroke="#a6b9cb"/>
+<text x="56" y="102" font-size="17" font-weight="700" fill="#3e566d">Cuentas</text>
+<path d="M56 115H623" stroke="#dae2eb"/>
+<text x="56" y="147" font-size="25" font-weight="700" fill="#15283d">Conectar una cuenta</text>
+<text x="69" y="182" font-size="17" font-weight="400" fill="#15283d">1. Cliente Personal</text>
+<text x="69" y="214" font-size="17" font-weight="400" fill="#15283d">2. Credenciales cargadas</text>
+<rect x="55" y="226" width="555" height="28" rx="7" fill="#e8f2ff" stroke="none"/>
+<text x="69" y="246" font-size="17" font-weight="700" fill="#155baf">3. Habilita Google Drive API</text>
+<path d="M56 248H624" stroke="#b6c7d8" stroke-dasharray="5 4"/>
+<text x="56" y="278" font-size="16" fill="#3e566d" font-weight="700">Referencia en la pantalla: «Habilitar API»</text>
+</svg>

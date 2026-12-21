@@ -1,3 +1,89 @@
+gdrivebridge-linux (0.4.0-13) unstable; urgency=medium
+
+  * Keep the guide visible in Accounts and Mount and clarify the OAuth states.
+  * Replace the Shared Drive terminal prompt with named choices.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Mon, 21 Dec 2026 01:56:41 -0500
+
+gdrivebridge-linux (0.4.0-12) unstable; urgency=medium
+
+  * Place the visual guide next to the account setup heading.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Mon, 21 Dec 2026 01:41:48 -0500
+
+gdrivebridge-linux (0.4.0-11) unstable; urgency=medium
+
+  * Number the actions on every guide screen and align the installation manual.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Mon, 21 Dec 2026 01:29:02 -0500
+
+gdrivebridge-linux (0.4.0-10) unstable; urgency=medium
+
+  * Use the project and application type labels shown in Google Cloud.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Mon, 21 Dec 2026 01:26:21 -0500
+
+gdrivebridge-linux (0.4.0-9) unstable; urgency=medium
+
+  * Keep a single visual guide entry on the home page.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Mon, 21 Dec 2026 01:22:32 -0500
+
+gdrivebridge-linux (0.4.0-8) unstable; urgency=medium
+
+  * Start the visual guide at Personal OAuth and retain the current step in the app.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Mon, 21 Dec 2026 01:18:02 -0500
+
+gdrivebridge-linux (0.4.0-7) unstable; urgency=medium
+
+  * Highlight the visual guide next to the setup heading on the home page.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Mon, 21 Dec 2026 01:02:48 -0500
+
+gdrivebridge-linux (0.4.0-6) unstable; urgency=medium
+
+  * Integrate the visual guide in the application window and connect its actions.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Mon, 21 Dec 2026 00:54:51 -0500
+
+gdrivebridge-linux (0.4.0-5) unstable; urgency=medium
+
+  * Add an illustrated walkthrough for installation, Personal OAuth, and mounting.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Mon, 21 Dec 2026 00:22:37 -0500
+
+gdrivebridge-linux (0.4.0-4) unstable; urgency=medium
+
+  * Move rclone OAuth out of GTK and honor the requested browser and Drive mode.
+  * Resolve rclone configuration and FUSE paths and keep raw logs private.
+  * Confirm interactive removal from the terminal when Zenity is unavailable.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Sun, 20 Dec 2026 23:52:43 -0500
+
+gdrivebridge-linux (0.4.0-3) unstable; urgency=medium
+
+  * Remove a mount's Nautilus bookmark when disabling the mount.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Sun, 20 Dec 2026 23:42:54 -0500
+
+gdrivebridge-linux (0.4.0-2) unstable; urgency=medium
+
+  * Add a first-run setup guide and an installation manual.
+  * Open Drive API in the imported project and guide users to the mount after OAuth.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Sun, 20 Dec 2026 23:15:41 -0500
+
+gdrivebridge-linux (0.4.0-1) unstable; urgency=medium
+
+  * Present the application as GDrive Linux and restore the original logo.
+  * Guide users through Personal-mode OAuth and import desktop client JSON.
+  * Refresh the Mount and Settings pages with grouped actions and clear states.
+  * Send OAuth credentials to rclone over authenticated loopback.
+  * Wait for rclone's exit status when the OAuth terminal closes.
+
+ -- Manuel Gonzalez <link28@gmail.com>  Sun, 20 Dec 2026 22:32:24 -0500
+
 gdrivebridge-linux (0.4.0~rc1-2) unstable; urgency=medium
 
   * Use the official application icon and show the installed version.

@@ -1,6 +1,6 @@
 # Contribuir
 
-Se aceptan mejoras a la GUI, pruebas y soluciones al problema de caducidad OAuth. Abrir issues o pull requests sin información personal ni credenciales. Documentar distribución, versión de rclone y pasos para reproducir.
+Se aceptan mejoras a la interfaz y pruebas. Abre issues o pull requests sin información personal ni credenciales. Documenta la distribución, la versión de rclone y los pasos para reproducir.
 
 ## Pruebas de la interfaz
 
@@ -14,4 +14,4 @@ Con GTK 3, PyGObject y Xvfb instalados, ejecuta desde la raíz del repositorio:
 )
 ```
 
-Las pruebas simulan los procesos externos y guardan las preferencias en un directorio temporal. El montaje real, OAuth y los cambios en archivos de Google Drive requieren pruebas de integración por separado.
+Las pruebas de GTK y del instalador simulan sus dependencias. La prueba de creación del remoto usa rclone con credenciales ficticias y una configuración temporal. El montaje real, el consentimiento de Google y los cambios en archivos de Drive requieren pruebas adicionales.

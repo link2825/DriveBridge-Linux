@@ -1,11 +1,11 @@
 # Problemas conocidos
 
-## Posible expiración OAuth a los 7 días
+## OAuth de proyectos externos en modo Prueba
 
-**Pendiente de reproducir.** En modo Prueba con scopes de Drive, Google puede invalidar el refresh token a los siete días. Investigar publicación en Producción, requisitos de verificación y flujo de reautorización seguro. Se solicitan contribuciones. Nunca adjuntar tokens ni secretos a issues.
+Google aplica una caducidad de siete días a los tokens para scopes de Drive en proyectos externos en estado Prueba. Para autorizar tu propia cuenta, usa el [modo Personal](GOOGLE_CLOUD.md), que permite la renovación automática sin esa limitación.
 
 ## Pendientes de validación
 
-- Probar la interfaz GTK3 en instalaciones limpias.
+- Validar el paquete desde cero en otras versiones de Ubuntu y en Debian.
 - Verificar escrituras pendientes antes de desmontar.
-- Probar la continuidad después de reiniciar y después de siete días.
+- Repetir la primera instalación y el arranque de sesión con el paquete nuevo en un entorno limpio.

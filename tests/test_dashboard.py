@@ -1,13 +1,99 @@
+import json
+import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from drivebridge import (DriveBridge, DriveQuota, Gio, GLib, Gtk, LEGACY_TARGET, MOUNT_DIR, MountStatus,
-                         RECOVERY_DELAY, RECOVERY_STABLE, account_target, query_mount_status, query_quota,
-                         request_mount_recovery)
+from drivebridge import (APP_NAME, GOOGLE_CLOUD_API_URL, GOOGLE_CLOUD_PERSONAL_URL,
+                         DriveBridge, Gio, GLib, Gtk, RECOVERY_DELAY, RECOVERY_STABLE)
+from mounts import DriveQuota, LEGACY_TARGET, MOUNT_DIR, MountStatus, account_target, query_mount_status, query_quota, request_mount_recovery
+from oauth import OAuthSession, create_drive_remote, drive_access_error, read_desktop_credentials
 from updates import Release, Version
+from visual_guide import STEPS
+
+
+class CredentialsTests(unittest.TestCase):
+    def test_reports_success_when_rclone_exits_after_closing_pty(self):
+        rclone = f'''#!{sys.executable}
+import os, sys, time
+if sys.argv[1] == "config":
+    os.write(1, b"OAuth complete\\n")
+    for fd in (0, 1, 2):
+        os.close(fd)
+    time.sleep(0.25)
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            executable = Path(folder) / 'rclone'
+            executable.write_text(rclone, encoding='utf-8')
+            executable.chmod(0o700)
+            with patch.dict(os.environ, {'PATH': folder + os.pathsep + os.environ['PATH']}):
+                self.assertIsNone(OAuthSession().run('Fixture', False, False, Mock()))
+
+    def test_manual_oauth_reports_google_consent_and_uses_the_existing_drive_choice(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            browser = root / 'xdg-open'
+            stamp = root / 'browser-opened'
+            browser.write_text(f'#!/bin/sh\ntouch "{stamp}"\n', encoding='utf-8')
+            browser.chmod(0o700)
+            rclone = root / 'rclone'
+            rclone.write_text(f'''#!{sys.executable}
+import subprocess,sys
+print("Use auto config?\\ny/n>", end="", flush=True)
+assert sys.stdin.readline().strip() == "y"
+subprocess.run(["xdg-open", "http://127.0.0.1:53682/auth?state=fixture"], check=True)
+print("http://127.0.0.1:53682/auth?state=fixture", flush=True)
+print("Got co", end="", flush=True)
+print("de", flush=True)
+print("Configure this as a Shared Drive?\\ny/n>", end="", flush=True)
+assert sys.stdin.readline().strip() == "n"
+''', encoding='utf-8')
+            rclone.chmod(0o700)
+            session = OAuthSession()
+            events = []
+            def notify(event, value):
+                events.append((event, value))
+                if event == 'shared-drive':
+                    session.send('n')
+            with patch.dict(os.environ, {'PATH': folder + os.pathsep + os.environ['PATH']}):
+                self.assertIsNone(session.run('Fixture', True, None, notify))
+            self.assertFalse(stamp.exists())
+            self.assertEqual([event for event, _ in events], ['link', 'consent-received', 'shared-drive'])
+
+    def test_pinpoints_disabled_api_without_returning_raw_oauth_output(self):
+        result = subprocess.CompletedProcess([], 1, '', 'SERVICE_DISABLED fixture-output')
+        with patch('oauth.dashboard_command', return_value=result):
+            self.assertEqual(drive_access_error('Fixture'),
+                             'Habilita Google Drive API en el paso 3. Después pulsa Verificar acceso.')
+
+    def test_excludes_web_clients_and_oversized_json(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'oauth.json'
+            path.write_text('{"web": {}}', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                read_desktop_credentials(path)
+            path.write_bytes(b' ' * 65_537)
+            with self.assertRaises(ValueError):
+                read_desktop_credentials(path)
+
+    @unittest.skipUnless(shutil.which('rclone'), 'Se necesita rclone para probar la configuración.')
+    def test_creates_private_remote_without_credentials_in_argv(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / 'rclone.conf'
+            with patch.dict(os.environ, {'RCLONE_CONFIG': str(config)}):
+                with patch('oauth.subprocess.Popen', wraps=subprocess.Popen) as popen:
+                    self.assertTrue(create_drive_remote('Fixture', 'fixture-client', 'fixture-value', 'drive.readonly'))
+                    self.assertNotIn('fixture-value', ' '.join(popen.call_args.args[0]))
+                self.assertFalse(create_drive_remote('Fixture', 'another-client', 'another-value', 'drive'))
+                result = subprocess.run(['rclone', 'config', 'dump'], capture_output=True, check=True)
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            remote = json.loads(result.stdout)['Fixture']
+            self.assertEqual(remote['client_secret'], 'fixture-value')
+            self.assertEqual(remote['scope'], 'drive.readonly')
 
 
 class DashboardTests(unittest.TestCase):
@@ -60,9 +146,190 @@ class DashboardTests(unittest.TestCase):
             self.window.sidebar.select_row(self.window.sidebar.get_row_at_index(index))
             self.assertEqual(self.window.pages.get_visible_child_name(), name)
 
+    def test_visual_guide_loads_each_illustration_and_preserves_the_current_step(self):
+        self.window.open_visual_guide()
+        guide = self.window.visual_guide
+        self.assertTrue(self.window.guide_panel.get_reveal_child())
+        self.assertIs(guide.get_toplevel(), self.window)
+        self.assertFalse(guide.previous.get_sensitive())
+        self.assertEqual(guide.title_label.get_text(), 'Crea tu cliente Personal')
+
+        for index, step in enumerate(STEPS):
+            self.assertEqual(guide.selector.get_active(), index)
+            self.assertIn(step.title, guide.title_label.get_text())
+            self.assertEqual(guide.instruction.get_text().splitlines(), [
+                f'{number}. {instruction}'
+                for number, instruction in enumerate(step.instructions, 1)
+            ])
+            self.assertIsNotNone(guide.picture.get_pixbuf(), step.image)
+            guide.next.clicked()
+
+        self.assertFalse(self.window.guide_panel.get_reveal_child())
+        self.window.open_visual_guide()
+        self.assertIs(self.window.visual_guide, guide)
+        self.assertEqual(guide.selector.get_active(), len(STEPS) - 1)
+        guide.previous.clicked()
+        self.assertEqual(guide.selector.get_active(), len(STEPS) - 2)
+        guide.back.clicked()
+        self.assertFalse(self.window.guide_panel.get_reveal_child())
+
+    def test_accounts_has_the_only_guide_button_beside_the_connection_heading(self):
+        def guide_buttons(widget):
+            if isinstance(widget, Gtk.Button) and widget.get_label() == 'Guía visual':
+                return [widget]
+            if isinstance(widget, Gtk.Container):
+                return [button for child in widget.get_children() for button in guide_buttons(child)]
+            return []
+
+        self.show_connections()
+        self.assertEqual(guide_buttons(self.window.pages.get_child_by_name('home')), [])
+        self.assertEqual(guide_buttons(self.window.get_titlebar()), [])
+        self.window.pages.set_visible_child_name('accounts')
+        guide, = guide_buttons(self.window.pages.get_child_by_name('accounts'))
+        title, _guide = guide.get_parent().get_children()
+        self.assertEqual(title.get_text(), 'Conectar una cuenta')
+        self.assertTrue(guide.get_style_context().has_class('drivebridge-guide-action'))
+        with patch('drivebridge.webbrowser.open') as browser:
+            guide.clicked()
+            self.assertTrue(self.window.guide_panel.get_reveal_child())
+            self.assertEqual(self.window.visual_guide.selector.get_active(), 0)
+            browser.assert_not_called()
+
+    def test_guide_starts_at_personal_and_only_launches_google_on_click(self):
+        with patch('drivebridge.webbrowser.open', return_value=True) as browser:
+            self.window.open_visual_guide()
+            guide = self.window.visual_guide
+            self.assertEqual(guide.action.get_label(), 'Abrir modo Personal')
+            browser.assert_not_called()
+            guide.action.clicked()
+            browser.assert_called_once_with(GOOGLE_CLOUD_PERSONAL_URL)
+            self.assertEqual(guide.selector.get_active(), 0)
+        with (patch('drivebridge.webbrowser.open', return_value=False) as browser,
+              patch.object(self.window, 'alert') as alert):
+            guide.action.clicked()
+            browser.assert_called_once_with(GOOGLE_CLOUD_PERSONAL_URL)
+            self.assertIn(GOOGLE_CLOUD_PERSONAL_URL, alert.call_args.args[0])
+            self.assertEqual(guide.selector.get_active(), 0)
+
+    def test_guide_stays_open_in_accounts_and_mount(self):
+        self.window.open_visual_guide()
+        guide = self.window.visual_guide
+        for step_id, section in (('09-autorizar', 'accounts'), ('12-montar', 'mount')):
+            index = next(i for i, step in enumerate(STEPS) if step.image == step_id)
+            guide.selector.set_active(index)
+            guide.action.clicked()
+            self.assertTrue(self.window.guide_panel.get_reveal_child())
+            self.assertEqual(self.window.pages.get_visible_child_name(), section)
+            self.assertEqual(guide.selector.get_active(), index)
+            self.assertFalse(self.window.guide_resume.get_visible())
+        guide.back.clicked()
+        self.assertTrue(self.window.guide_resume.get_visible())
+        self.assertEqual(self.window.pages.get_visible_child_name(), 'mount')
+        self.window.guide_resume.get_children()[-1].clicked()
+        self.assertTrue(self.window.guide_panel.get_reveal_child())
+        guide.selector.set_active(len(STEPS) - 1)
+        guide.next.clicked()
+        self.assertFalse(self.window.guide_panel.get_reveal_child())
+        self.assertFalse(self.window.guide_resume.get_visible())
+        self.assertEqual(self.window.accounts_guide.get_label(), 'Guía visual')
+
+    def test_existing_drive_choice_uses_spanish_buttons_and_updates_status(self):
+        window = self.window
+        window.open_visual_guide()
+        window.follow_guide_authorization('10-permisos')  # Browsing other steps is not interrupted.
+        guide = window.visual_guide
+        consent_index = next(i for i, step in enumerate(STEPS) if step.image == '10-permisos')
+        guide.selector.set_active(consent_index)
+        for response, value in ((Gtk.ResponseType.YES, 'n'), (Gtk.ResponseType.NO, 'y')):
+            with self.subTest(response=response):
+                window.oauth_session = Mock()
+                window.oauth_session.cancelled.is_set.return_value = False
+                window.busy = True
+                window.offer_link('http://127.0.0.1:53682/auth?state=fixture')
+
+                def choose(dialog):
+                    self.assertIsNone(window.latest_url)
+                    self.assertFalse(window.open_btn.get_visible())
+                    self.assertIn('Permiso de Google recibido', window.credential_status.get_text())
+                    self.assertEqual(guide.selector.get_active(), consent_index + 1)
+                    self.assertEqual(dialog.get_widget_for_response(Gtk.ResponseType.YES).get_label(),
+                                     'Mi unidad personal')
+                    return response
+
+                with patch.object(Gtk.MessageDialog, 'run', choose):
+                    window.present_drive_type_question()
+                window.oauth_session.send.assert_called_once_with(value)
+
+        window.show_auth_result('Fixture', None)
+        window.finish()
+        self.assertIn('Cuenta autorizada', window.credential_status.get_text())
+        self.assertEqual(guide.selector.get_active(), consent_index + 2)
+        self.assertFalse(window.cancel_oauth_button.get_visible())
+
+    def test_guide_import_and_project_specific_api(self):
+        self.window.open_visual_guide()
+        guide = self.window.visual_guide
+        import_index = next(i for i, step in enumerate(STEPS) if step.image == '06-importar')
+        guide.selector.set_active(import_index)
+        with patch.object(self.window, 'import_desktop_credentials', return_value=True) as importer:
+            guide.action.clicked()
+            importer.assert_called_once_with()
+            self.assertEqual(guide.selector.get_active(), import_index + 1)
+            self.assertTrue(self.window.guide_panel.get_reveal_child())
+        with (patch('drivebridge.webbrowser.open', return_value=True) as browser,
+              patch.object(self.window, 'alert') as alert):
+            guide.action.clicked()
+            alert.assert_called_once()
+            browser.assert_not_called()
+            self.window.oauth_project = 'fixture-project'
+            guide.action.clicked()
+            browser.assert_called_once_with(GOOGLE_CLOUD_API_URL + '?project=fixture-project')
+            self.assertEqual(guide.selector.get_active(), import_index + 2)
+
+    def test_name_and_import_desktop_oauth_json_from_accounts(self):
+        self.assertEqual(APP_NAME, 'GDrive Linux')
+        self.assertEqual(self.window.get_titlebar().get_title(), APP_NAME)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'oauth.json'
+            path.write_text(json.dumps({'installed': {
+                'client_id': 'fixture.apps.googleusercontent.com', 'client_secret': 'fixture-value',
+                'project_id': 'fixture-drive',
+            }}), encoding='utf-8')
+            dialog = Mock()
+            dialog.run.return_value = Gtk.ResponseType.ACCEPT
+            dialog.get_filename.return_value = str(path)
+            with patch.object(Gtk.FileChooserNative, 'new', return_value=dialog):
+                self.window.import_desktop_credentials()
+        self.assertEqual(self.window.client_id.get_text(), 'fixture.apps.googleusercontent.com')
+        self.assertEqual(self.window.client_secret.get_text(), 'fixture-value')
+        self.assertFalse(self.window.client_secret.get_visibility())
+        self.assertIn('Credenciales cargadas', self.window.credential_status.get_text())
+        with patch('drivebridge.webbrowser.open') as open_url:
+            self.window.open_drive_api()
+            open_url.assert_called_once_with(GOOGLE_CLOUD_API_URL + '?project=fixture-drive')
+            open_url.reset_mock()
+            self.window.client_id.set_text('otro.apps.googleusercontent.com')
+            self.window.open_drive_api()
+            open_url.assert_called_once_with(GOOGLE_CLOUD_API_URL)
+
+    def test_empty_dashboard_guides_to_accounts_and_mount_selects_authorized_remote(self):
+        self.show_connections()
+        self.assertTrue(self.window.home_setup.get_visible())
+        self.assertFalse(self.window.home_account_card.get_visible())
+        self.show_connections('Anterior', 'Nueva')
+        self.assertFalse(self.window.home_setup.get_visible())
+        self.assertTrue(self.window.home_account_card.get_visible())
+        with patch.object(self.window, 'refresh_remotes'):
+            self.window.show_auth_result('Nueva', None)
+        self.assertTrue(self.window.continue_mount_button.get_visible())
+        self.window.continue_to_mount()
+        self.assertEqual(self.window.pages.get_visible_child_name(), 'mount')
+        self.assertEqual(self.window.remote.get_active_text(), 'Nueva')
+
     def test_update_shows_banner_and_only_notifies_once(self):
         self.assertEqual(self.window.get_titlebar().get_subtitle(), f'Versión {self.window.local_version}')
         self.assertFalse(self.window.update_banner.get_visible())
+        self.assertFalse(self.window.update_link.get_visible())
         release = Release('v99.0.0', Version.parse('v99.0.0'))
         self.window.notifications = True
         with (patch('drivebridge.available_release', return_value=release) as lookup,
@@ -74,11 +341,13 @@ class DashboardTests(unittest.TestCase):
             self.window.update_button.clicked()
             notify.assert_called_once()
         self.assertTrue(self.window.update_banner.get_visible())
+        self.assertTrue(self.window.update_link.get_visible())
         with patch.object(Gtk, 'show_uri_on_window') as open_uri:
             self.window.update_link.clicked()
         self.assertEqual(open_uri.call_args.args[1], release.url)
         self.window.show_update(None)
         self.assertFalse(self.window.update_banner.get_visible())
+        self.assertFalse(self.window.update_link.get_visible())
 
     def test_dashboard_reconnects_selected_remote(self):
         self.assertFalse(self.window.reconnect_drive.get_sensitive())
@@ -91,23 +360,50 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.window.name.get_text(), 'DriveDePrueba')
         self.assertEqual(self.window.pages.get_visible_child_name(), 'accounts')
 
+    def test_connection_snapshots_gtk_settings_before_background_lookup(self):
+        window = self.window
+        window.name.set_text('Fixture')
+        window.client_id.set_text('fixture-client')
+        window.client_secret.set_text('fixture-secret')
+        window.auth_mode.set_active_id('manual')
+        window.shared_drive.set_active(True)
+        self.assertEqual(window.drive_type.get_active_id(), 'shared')
+        with (patch.object(window, 'run_dashboard_task') as work,
+              patch('drivebridge.dashboard_command') as cli,
+              patch('drivebridge.create_drive_remote', return_value=True),
+              patch('drivebridge.OAuthSession.run', return_value=None) as oauth,
+              patch('drivebridge.drive_access_error', return_value=None)):
+            window.create_connection()
+            cli.assert_not_called()
+            window.shared_drive.set_active(False)
+            window.auth_mode.set_active_id('browser')
+            _, read_done = work.call_args.args
+            read_done(subprocess.CompletedProcess([], 0, '', ''))
+            authorize, done = work.call_args.args
+            done(authorize())
+        self.assertEqual(oauth.call_args.args[:3], ('Fixture', True, True))
+
     def test_open_drive_requires_detected_mount(self):
         self.assertFalse(self.window.open_drive.get_sensitive())
         service = subprocess.CompletedProcess([], 0, 'LoadState=loaded\nActiveState=active\n'
                                                'UnitFileState=enabled\nResult=success\n', '')
         mount = subprocess.CompletedProcess([], 0, 'fuse.rclone\n', '')
         with patch('drivebridge.mount_snapshot', side_effect=lambda _: (None, {LEGACY_TARGET: query_mount_status()})):
-            with patch('drivebridge.subprocess.run', side_effect=[service, mount]) as run:
+            with patch('oauth.subprocess.run', side_effect=[service, mount]) as run:
                 self.window.refresh_status()
             self.assertIn('-M', run.call_args.args[0])
             self.assertTrue(self.window.open_drive.get_sensitive())
+            self.assertTrue(self.window.open_mount_button.get_visible())
+            self.assertEqual(self.window.mount_state.get_text(), 'Montado')
+            self.assertEqual(self.window.install_mount_button.get_label(), 'Actualizar montaje')
             with patch.object(Gtk, 'show_uri_on_window') as open_uri:
                 self.window.open_drive.clicked()
             self.assertEqual(open_uri.call_args.args[1], MOUNT_DIR.as_uri())
-            with patch('drivebridge.subprocess.run', side_effect=[service, OSError('fallo simulado')]):
+            with patch('oauth.subprocess.run', side_effect=[service, OSError('fallo simulado')]):
                 self.window.diagnose_mount()
         self.assertEqual(self.window.pages.get_visible_child_name(), 'activity')
         self.assertFalse(self.window.open_drive.get_sensitive())
+        self.assertFalse(self.window.open_mount_button.get_visible())
         self.assertEqual(self.window.home_status.get_text(), 'Estado desconocido')
 
     def test_theme_changes_and_saves_preference(self):
@@ -315,7 +611,7 @@ class MountRecoveryTests(unittest.TestCase):
             record = ('{"__MONOTONIC_TIMESTAMP": "%d", "MESSAGE": '
                       '"drivebridge-rclone.service: Start request repeated too quickly."}' % timestamp)
             journal = subprocess.CompletedProcess([], 0, record, '')
-            with self.subTest(timestamp=timestamp), patch('drivebridge.dashboard_command',
+            with self.subTest(timestamp=timestamp), patch('mounts.dashboard_command',
                     side_effect=[service, mount, journal]) as command:
                 status = query_mount_status()
             self.assertEqual(status.limit_hit, expected)
@@ -326,8 +622,8 @@ class MountRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             marker = Path(folder) / 'private' / 'mount-recovery'
             status = MountStatus('failed', 'enabled', False, 'start-limit-hit', 42, mount_free=True)
-            with patch('drivebridge.query_mount_status', return_value=status), \
-                 patch('drivebridge.dashboard_command',
+            with patch('mounts.query_mount_status', return_value=status), \
+                 patch('mounts.dashboard_command',
                        return_value=subprocess.CompletedProcess([], 0)) as command:
                 self.assertEqual(request_mount_recovery(42, marker), 'queued')
                 self.assertEqual(request_mount_recovery(42, Path(str(marker))), 'already-attempted')
@@ -342,8 +638,8 @@ class MountRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             marker = Path(folder) / 'mount-recovery'
             for status in (occupied, changed):
-                with self.subTest(status=status), patch('drivebridge.query_mount_status', return_value=status), \
-                     patch('drivebridge.dashboard_command') as command:
+                with self.subTest(status=status), patch('mounts.query_mount_status', return_value=status), \
+                     patch('mounts.dashboard_command') as command:
                     self.assertEqual(request_mount_recovery(42, marker), 'changed')
                     command.assert_not_called()
             self.assertFalse(marker.exists())
@@ -351,8 +647,8 @@ class MountRecoveryTests(unittest.TestCase):
     def test_systemctl_failure_still_consumes_the_attempt(self):
         status = MountStatus('failed', 'enabled', False, 'start-limit-hit', 42, mount_free=True)
         with tempfile.TemporaryDirectory() as folder, \
-             patch('drivebridge.query_mount_status', return_value=status), \
-             patch('drivebridge.dashboard_command',
+             patch('mounts.query_mount_status', return_value=status), \
+             patch('mounts.dashboard_command',
                    return_value=subprocess.CompletedProcess([], 1)) as command:
             marker = Path(folder) / 'mount-recovery'
             self.assertEqual(request_mount_recovery(42, marker), 'start-error')
@@ -363,7 +659,7 @@ class MountRecoveryTests(unittest.TestCase):
 class QuotaTests(unittest.TestCase):
     def test_quota_uses_real_total_and_combined_usage(self):
         result = subprocess.CompletedProcess([], 0, '{"total": 150, "used": 70, "other": 14, "free": 66}', '')
-        with patch('drivebridge.dashboard_command', return_value=result) as command:
+        with patch('mounts.dashboard_command', return_value=result) as command:
             quota = query_quota('Fixture')
         self.assertEqual(quota, DriveQuota(True, 84, 150))
         command.assert_called_once_with(['rclone', 'about', '--json', '--ask-password=false',
@@ -381,6 +677,6 @@ class QuotaTests(unittest.TestCase):
             ('', 'network failure', 1, DriveQuota(False)),
         ]
         for stdout, stderr, code, expected in cases:
-            with self.subTest(stdout=stdout, stderr=stderr), patch('drivebridge.dashboard_command',
+            with self.subTest(stdout=stdout, stderr=stderr), patch('mounts.dashboard_command',
                     return_value=subprocess.CompletedProcess([], code, stdout, stderr)):
                 self.assertEqual(query_quota('Fixture'), expected)

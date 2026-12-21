@@ -14,6 +14,8 @@ class InstallerTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.home = root / 'home'
         self.home.mkdir()
+        self.config = self.home / 'config %personal.conf'
+        self.config.touch()
         self.calls = root / 'calls'
         self.unit = self.home / '.config/systemd/user/drivebridge-rclone.service'
         mocks = root / 'bin %portable'
@@ -21,12 +23,24 @@ class InstallerTests(unittest.TestCase):
         self.rclone = mocks / 'rclone'
         stubs = {
             'rclone': '''
+                if [[ $* == 'config paths --ask-password=false' ]]; then
+                    printf 'Config file: %s\n' "$TEST_CONFIG"
+                    exit 0
+                fi
+                if [[ $1 == --config ]]; then
+                    [[ $2 == "$TEST_CONFIG" && $3 == --ask-password=false ]] || exit 97
+                    shift 3
+                fi
                 case "$*" in
+                    version) printf '%s\n' 'rclone fixture' ;;
                     listremotes) printf '%s\n' Fixture: Cuenta-A: Cuenta-B: ;;
                     'lsf --max-depth 1 -- Fixture:'|'lsf --max-depth 1 -- Cuenta-A:'|\
                     'lsf --max-depth 1 -- Cuenta-B:') exit 0 ;;
                     *) exit 98 ;;
                 esac
+            ''',
+            'journalctl': '''
+                printf '%s\n' 'fixture-refresh-secret invalid_grant' 'filename-private.txt'
             ''',
             'mountpoint': '''
                 case "$2" in
@@ -68,7 +82,7 @@ class InstallerTests(unittest.TestCase):
             stub.write_text('#!/bin/bash\n' + body, encoding='utf-8')
             stub.chmod(0o700)
         self.environment = {'HOME': str(self.home), 'PATH': f'{mocks}:/usr/bin:/bin',
-                            'TEST_CALLS': str(self.calls)}
+                            'TEST_CALLS': str(self.calls), 'TEST_CONFIG': str(self.config)}
 
     def install(self, *arguments, remote='Fixture'):
         return subprocess.run(['/bin/bash', str(INSTALLER), remote, 'writes', '2G', *arguments],
@@ -82,6 +96,7 @@ class InstallerTests(unittest.TestCase):
         unit = self.unit.read_text(encoding='utf-8')
         escaped_rclone = str(self.rclone).replace('%', '%%')
         self.assertIn(f'ExecStart=":{escaped_rclone}" mount Fixture:', unit)
+        self.assertIn(f'"--config={str(self.config).replace("%", "%%")}" --ask-password=false', unit)
         self.assertIn('StartLimitIntervalSec=300\nStartLimitBurst=5\n', unit)
         self.assertIn('RestartSec=10\n', unit)
 
@@ -110,6 +125,21 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
         self.assertFalse(self.unit.exists())
 
+    def test_unattended_uninstall_refuses_when_confirmation_is_missing(self):
+        result = subprocess.run(['/bin/bash', str(INSTALLER.with_name('uninstall.sh'))],
+                                input='', env=self.environment, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('requiere confirmación', result.stdout)
+        self.assertFalse(self.calls.exists())
+
+    def test_diagnosis_reports_known_categories_without_raw_journal(self):
+        result = subprocess.run(['/bin/bash', str(INSTALLER.with_name('diagnose.sh'))],
+                                env=self.environment, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Google rechazó el permiso guardado', result.stdout)
+        self.assertNotIn('fixture-refresh-secret', result.stdout + result.stderr)
+        self.assertNotIn('filename-private.txt', result.stdout + result.stderr)
+
     def test_two_accounts_mount_independently_with_distinct_caches_and_startup(self):
         self.assertEqual(self.install().returncode, 0)
         legacy_content = self.unit.read_text(encoding='utf-8')
@@ -125,6 +155,14 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('--user enable --now drivebridge-rclone-Cuenta-A.service', calls)
         self.assertIn('--user start drivebridge-rclone-Cuenta-B.service', calls)
         self.assertNotIn('--user enable --now drivebridge-rclone-Cuenta-B.service', calls)
+        bookmarks = self.home / '.config/gtk-3.0/bookmarks'
+        removed_uri = (self.home / 'GoogleDrives/Cuenta-A').as_uri()
+        other_uri = (self.home / 'GoogleDrives/Cuenta-B').as_uri()
+        removed_bookmark = f'{removed_uri} Google Drive (Cuenta-A)'
+        user_bookmark = 'smb://fixture/data Archivos compartidos'
+        self.assertIn(removed_bookmark, bookmarks.read_text(encoding='utf-8').splitlines())
+        with bookmarks.open('a', encoding='utf-8') as file:
+            file.write(user_bookmark + '\n')
         result = subprocess.run(['/bin/bash', str(INSTALLER.with_name('uninstall.sh')),
                                  '--yes', '--account', 'Cuenta-A'], env=self.environment,
                                 capture_output=True, text=True, timeout=10)
@@ -133,6 +171,10 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((self.home / 'fake-Cuenta-B').exists())
         self.assertTrue((self.home / 'fake-mounted').exists())
         self.assertTrue((self.home / '.cache/gdrivebridge/Cuenta-A').is_dir())
+        lines = bookmarks.read_text(encoding='utf-8').splitlines()
+        self.assertNotIn(removed_bookmark, lines)
+        self.assertIn(f'{other_uri} Google Drive (Cuenta-B)', lines)
+        self.assertIn(user_bookmark, lines)
 
     def test_does_not_duplicate_a_remote_already_configured_in_the_legacy_unit(self):
         self.environment['TEST_LEGACY_REMOTE'] = 'Cuenta-A'

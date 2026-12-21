@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=GdriveBridge Linux
+Name=GDrive Linux
 Comment=Mount and manage Google Drive connections
 Comment[es]=Monta y administra conexiones de Google Drive
 Exec=gdrivebridge-linux

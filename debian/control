@@ -12,6 +12,6 @@ Architecture: all
 Depends: ${misc:Depends}, fuse3, gir1.2-gtk-3.0, python3, python3-gi, rclone, systemd, util-linux
 Recommends: xdg-utils, zenity
 Description: Google Drive integration for the Linux desktop
- GdriveBridge Linux configures and monitors Google Drive mounts through
+ GDrive Linux configures and monitors Google Drive mounts through
  rclone and systemd user services. It provides a GTK interface for multiple
  connections, storage quotas, independent caches and desktop notifications.

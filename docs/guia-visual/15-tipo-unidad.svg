@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="332" viewBox="0 0 680 332" font-family="DejaVu Sans, sans-serif">
+<title>Tipo de unidad de Google Drive</title>
+<rect width="680" height="332" rx="18" fill="#e8f2ff"/>
+<g fill="#155baf" font-size="18" font-weight="bold">
+  <text x="34" y="51">GDrive Linux · Cuentas</text>
+  <text x="552" y="51">EJEMPLO</text>
+</g>
+<rect x="32" y="73" width="616" height="220" rx="14" fill="#fff" stroke="#a6b9cb"/>
+<text x="58" y="118" fill="#15283d" font-size="24" font-weight="bold">Tipo de unidad de Google Drive</text>
+<path d="M57 136H621" stroke="#dae2eb"/>
+<circle cx="70" cy="167" r="7" fill="#155baf"/>
+<text x="90" y="173" fill="#15283d" font-size="19" font-weight="bold">Mi unidad personal</text>
+<text x="90" y="197" fill="#3e566d" font-size="16">Para los archivos de tu Google Drive.</text>
+<circle cx="70" cy="222" r="7" fill="none" stroke="#3e566d"/>
+<text x="90" y="228" fill="#15283d" font-size="19">Unidad compartida de Workspace</text>
+<text x="90" y="252" fill="#3e566d" font-size="16">Para una unidad compartida de tu organización.</text>
+</svg>
